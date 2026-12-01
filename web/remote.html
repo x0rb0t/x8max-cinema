@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="{{language}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#102020">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/icon.webp" type="image/webp"><link rel="apple-touch-icon" href="/icon.webp">
+<title>{{remote_title}}</title>
+<style>
+:root{color-scheme:dark;--bg:#101d1e;--card:#1b2b2c;--line:#354747;--ink:#f7f1e4;--muted:#bdcbc4;--gold:#ffbf69;--goldink:#251c12;--radius:18px}
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 75% 0%,#24403c 0,transparent 380px),var(--bg);color:var(--ink);font:16px/1.45 Roboto,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{width:min(100%,720px);margin:auto;padding:max(20px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) max(30px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
+header{display:flex;align-items:center;gap:12px;margin:4px 2px 20px}
+header img{width:56px;height:56px;border:1px solid #49635c;border-radius:16px}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,5vw,32px);line-height:1.04;letter-spacing:-.05em}
+h2,summary{font-size:20px;letter-spacing:-.035em;font-weight:650}header small{color:var(--muted)}
+.live{margin-left:auto;color:#b1e4c9;font-size:13px;font-weight:600;white-space:nowrap}.live::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:#a4deb9;margin-right:6px}
+nav,.choices,.pair-actions,.file-actions,.play-actions{display:grid;gap:5px}
+nav{grid-template-columns:repeat(4,minmax(0,1fr));padding:4px;border:1px solid var(--line);border-radius:14px;background:#132223;margin-bottom:12px}
+button,input,select{font:inherit;min-width:0}button,select,.pick,input[type=text]{min-height:46px;color:var(--ink);background:#263b3b;border:1px solid var(--line);border-radius:11px;padding:8px 11px}
+button,.pick,select,summary{cursor:pointer;touch-action:manipulation}
+button,.pick{font-weight:600}button:disabled,select:disabled,.pick:has(input:disabled){opacity:.42;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible,.pick:focus-within,summary:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+nav button{padding:6px 2px;font-size:14px;border:0;background:transparent;color:var(--muted)}
+nav .on,.primary,.choices .on{background:var(--gold);border-color:var(--gold);color:var(--goldink)}
+.card,#pair{border:1px solid var(--line);border-radius:var(--radius);background:var(--card);padding:17px;margin-top:12px}
+.card h2{margin-bottom:13px}.topline{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.topline output,.current{color:var(--gold);font-size:14px;font-variant-numeric:tabular-nums}
+.choices{grid-template-columns:repeat(2,minmax(0,1fr))}.choices.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.choices button{padding:9px 3px;line-height:1.25;font-size:15px}.choices.three button{font-size:clamp(12px,3.55vw,16px)}.choices small{display:block;color:var(--muted);font-size:13px;margin-top:4px;font-weight:400}.choices .on small{color:#4d351b}
+.group{margin:15px 0 7px;font-size:14px;color:var(--muted);font-weight:550}
+.name{font-size:17px;font-weight:550;overflow-wrap:anywhere;margin-bottom:12px}.small{color:var(--muted);font-size:14px}
+.file-actions,.pair-actions{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.pick{position:relative;display:grid;align-content:center;text-align:center;overflow:hidden}.pick input{position:absolute;inset:0;cursor:pointer;width:100%;height:100%;opacity:0}
+.pick.primary{grid-column:1/-1}.primary{color:var(--goldink)}.help{margin-top:11px}
+.field{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.08fr);align-items:center;gap:10px;min-height:53px;margin-top:7px}
+.field select{width:100%}.slider{display:block;margin:15px 0 8px}.slider span{display:flex;align-items:baseline;justify-content:space-between}.volume-row{display:flex;align-items:center;gap:12px}.volume-row input{min-width:0;flex:1}.volume-row button{min-width:118px}#remotePlay{width:100%;margin-top:12px}#remoteReason{margin-top:6px}.slider output{color:var(--gold)}
+input[type=range]{width:100%;height:44px;margin:0;accent-color:var(--gold)}progress{width:100%;accent-color:var(--gold);margin-top:8px}
+.play-actions{grid-template-columns:1fr 1.5fr 1fr}.time{font-variant-numeric:tabular-nums}
+summary{display:flex;align-items:center;justify-content:space-between;list-style:none;min-height:46px}summary::-webkit-details-marker{display:none}summary::after{content:"+";font-size:24px;color:var(--gold)}details[open] summary::after{content:"−"}details.card{padding-top:7px;padding-bottom:7px}details[open].card{padding-bottom:18px}
+#connection,#notice:not(:empty){border-left:3px solid var(--gold);padding:7px 12px;color:#ffe0b0;margin:10px 0}#pair label{display:block;margin-bottom:8px}
+@media(min-width:570px){main{padding-top:36px}.card{padding:23px}nav button{font-size:16px}.file-actions{grid-template-columns:1.8fr 1.1fr 1fr}.pick.primary{grid-column:auto}.choices button{font-size:16px}}
+@media(max-width:355px){.live{font-size:0}.choices.three button{font-size:12px}.field{grid-template-columns:1fr}.card{padding:13px}nav button{font-size:13px}}
+</style></head>
+<body><main>
+<header><img src="/icon.webp" alt="" width="56" height="56"><div><small>{{projector_remote}}</small><h1>X8Max Cinema</h1></div><span class="live" id="live" hidden>{{connected}}</span></header>
+<p id="connection" role="status">{{connecting}}</p>
+<form id="pair" hidden><label for="keyInput">{{enter_code}}</label><div class="pair-actions"><input id="keyInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required><button class="primary">{{connect}}</button></div></form>
+<div id="panel" hidden>
+<nav aria-label="{{projector_mode}}"><button data-mode="home">{{menu}}</button><button data-mode="air">AirPlay</button><button data-mode="film">{{movie}}</button><button data-mode="settings">{{settings}}</button></nav>
+<p id="notice" role="status"></p>
+<section class="card" id="airPanel" hidden><div class="topline"><h2>{{mirroring}}</h2><output id="bufferNow"></output></div>
+<div class="choices" aria-label="{{air_frame}}"><button data-profile="window">{{window}}</button><button data-profile="full">{{fullscreen}}</button></div>
+<p class="group">{{air_buffer}}</p><div class="choices three" aria-label="{{buffer_presets}}">
+<button data-buffer="60">{{reaction}}<small>60 {{unit_ms}}</small></button><button data-buffer="500">{{balanced}}<small>500 {{unit_ms}}</small></button><button data-buffer="3000">{{smooth}}<small>3 {{unit_seconds}}</small></button></div>
+<button id="remotePlay">{{play_on_mac}}</button><p id="remoteReason" class="small">{{remote_unavailable}}</p></section>
+<section class="card" id="playback" hidden><div class="topline"><h2>{{playback}}</h2><output id="time" class="time"></output></div>
+<input id="seek" type="range" min="0" max="1" value="0" aria-label="{{position}}">
+<div class="play-actions"><button data-skip="-10000">−10 {{unit_seconds}}</button><button class="primary" id="toggle">{{pause}}</button><button data-skip="10000">+10 {{unit_seconds}}</button></div>
+<label class="field">{{audio}}<select id="audio"></select></label><label class="field">{{subtitles}}<select id="subs"></select></label></section>
+<section class="card" id="sound" hidden><div class="topline"><h2><label for="volume">{{volume}}</label></h2><output id="volVal" for="volume"></output></div>
+<div class="volume-row"><input id="volume" type="range" min="0" max="100" step="1"><button id="mute">{{mute}}</button></div></section>
+<section class="card"><h2>{{movie_on_device}}</h2><p id="file" class="name"></p>
+<div class="file-actions"><label class="pick primary"><span id="choose">{{upload_movie}}</span><input id="movie" type="file" accept="video/*,.mkv,.mp4,.mov"></label>
+<label class="pick" id="subAction">{{add_srt}}<input id="sub" type="file" accept=".srt"></label><button id="clear">{{clear}}</button></div>
+<p class="small help">{{upload_hint}}</p><progress id="progress" max="1" value="0" hidden></progress></section>
+<details class="card"><summary>{{picture_sound}}</summary>
+<label class="field">{{air_frame}}<select id="profile"><option value="window">{{window}}</option><option value="full">{{fullscreen}} · 125%</option></select></label>
+<label class="field">{{air_buffer}}<select id="buffer"><option value="0">0 {{unit_ms}}</option><option value="60">60 {{unit_ms}}</option><option value="120">120 {{unit_ms}}</option><option value="240">240 {{unit_ms}}</option><option value="360">360 {{unit_ms}}</option><option value="500">500 {{unit_ms}}</option><option value="1000">1 {{unit_seconds}}</option><option value="2000">2 {{unit_seconds}}</option><option value="3000">3 {{unit_seconds}}</option><option value="5000">5 {{unit_seconds}}</option></select></label>
+<label class="field">{{scale}}<select id="scale"><option value="fit">{{fit}}</option><option value="fill">{{fill}}</option><option value="zoom">{{manual}}</option></select></label>
+<label class="slider"><span>{{zoom}} <output id="zoomVal"></output></span><input id="zoom" type="range" min="50" max="250" step="5"></label>
+<label class="slider"><span>{{video_offset}} <output id="offsetVal"></output></span><input id="offset" type="range" min="-500" max="500" step="25"></label>
+<p class="small">{{offset_hint}}</p></details>
+</div></main><script>
+
+'use strict';
+const el=id=>document.getElementById(id);
+function savedKey(){try{return localStorage.getItem('projectorKey')||''}catch{return ''}}
+let key=location.hash.slice(1)||savedKey();
+function pairing(message){el('live').hidden=true;el('panel').hidden=true;el('pair').hidden=false;el('connection').hidden=false;el('connection').textContent=message}
+el('pair').onsubmit=e=>{e.preventDefault();key=el('keyInput').value.trim().split('#').pop();el('keyInput').value='';refresh()};
+
+let busy=false,current={},lastError='',reading=false;
+function note(s){el('notice').textContent=s}
+async function request(path,method='GET'){
+ const c=new AbortController(),timer=setTimeout(()=>c.abort(),4500);
+ try{
+  const r=await fetch(path,{method,headers:{'X-X8-Key':key},cache:'no-store',signal:c.signal});
+  if(!r.ok){const e=new Error(await r.text());e.status=r.status;throw e}return r;
+ }finally{clearTimeout(timer)}
+}
+async function command(k,v=''){
+ try{await request('/cmd/'+k+'?'+encodeURIComponent(v),'POST');lastError='';await refresh()}catch(e){note(String(e.message))}
+}
+let dragging='';
+function setField(id,v){if(dragging!==id && el(id).value!==String(v))el(id).value=v}
+function buttons(attribute,value){
+ document.querySelectorAll('[data-'+attribute+']').forEach(button=>{
+  const selected=button.dataset[attribute]===String(value);
+  button.classList.toggle('on',selected);button.setAttribute('aria-pressed',String(selected));
+ });
+}
+function tracks(id,items,off){
+ const s=el(id),options=off?[{id:'off',title:{{js:off}}},...items]:items;
+ const signature=JSON.stringify(options.map(x=>[x.id,x.title]));
+ if(s.dataset.list!==signature){s.replaceChildren(...options.map(x=>new Option(x.title,x.id)));s.dataset.list=signature}
+ const selected=items.find(x=>x.selected);setField(id,selected?selected.id:off?'off':(options[0]||{}).id||'');s.disabled=!items.length;
+}
+const fmt=ms=>{let s=Math.floor(Math.max(0,ms)/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
+async function refresh(){
+ if(reading)return;if(!key){if(el('pair').hidden)pairing({{js:pair_hint}});return}reading=true;
+ try{const s=await(await request('/state')).json();current=s;
+ el('pair').hidden=true;el('panel').hidden=false;el('connection').hidden=true;
+ if(location.hash!=='#'+key)history.replaceState(null,'','#'+key);
+ try{if(savedKey()!==key)localStorage.setItem('projectorKey',key)}catch{}
+ el('live').hidden=false;
+ buttons('mode',s.mode);buttons('profile',s.profile);buttons('buffer',s.buffer);
+ el('airPanel').hidden=s.mode!=='air';
+ el('remotePlay').disabled=!s.remotePlay;
+ el('remoteReason').hidden=s.remotePlay&&!s.remoteStatus;
+ el('remoteReason').textContent=s.remotePlay?s.remoteStatus:{{js:remote_unavailable}};
+ el('sound').hidden=s.mode!=='air'&&s.mode!=='film';
+ setField('volume',s.volume);if(dragging!=='volume')el('volVal').textContent=s.volume+'%';
+ el('mute').textContent=s.volume===0?{{js:unmute}}:{{js:mute}};el('mute').setAttribute('aria-pressed',String(s.volume===0));
+ el('bufferNow').textContent=s.buffer>=1000?(s.buffer/1000)+' ' + {{js:unit_seconds}}:s.buffer+' ' + {{js:unit_ms}};
+ el('subAction').hidden=!s.file;el('clear').hidden=!s.file;
+ el('file').textContent=s.file||{{js:no_movie}};el('choose').textContent=s.file?{{js:replace_movie}}:{{js:upload_movie}};
+ el('clear').disabled=busy||!s.file;el('sub').disabled=busy||!s.file;el('movie').disabled=busy;
+ el('playback').hidden=s.mode!=='film'||!s.file;el('toggle').textContent=s.ready?{{js:pause}}:{{js:play}};
+ el('time').textContent=fmt(s.position)+' / '+fmt(s.duration);el('seek').max=s.duration||1;setField('seek',s.position);
+ tracks('audio',s.audio,false);tracks('subs',s.subs,true);
+ for(const id of ['profile','scale','zoom','offset','buffer'])setField(id,s[id]);
+ el('zoomVal').textContent=s.zoom+'%';el('offsetVal').textContent=s.offset+' ' + {{js:unit_ms}};
+ if(!busy)note(lastError||s.message);
+ }catch(e){
+   if(e.status===403){const old=key;key='';const saved=savedKey();if(saved&&saved!==old)key=saved;
+      if(!key)pairing({{js:expired_key}})}
+   else{el('live').hidden=true;el('connection').hidden=false;el('connection').textContent={{js:retry_connection}}}
+ }finally{reading=false}
+}
+function upload(input,sub){
+ const f=input.files[0];input.value='';if(!f||busy)return;
+ if(f.size<1||f.size>(sub?2000000:2000000000)){note({{js:invalid_size}});return}
+ if(!sub&&current.file&&!confirm({{js:confirm_replace}}))return;
+ const x=new XMLHttpRequest();busy=true;el('progress').hidden=false;el('progress').value=0;
+ x.open('POST',sub?'/subtitle':'/movie');x.setRequestHeader('X-X8-Key',key);x.setRequestHeader('X-X8-Name',encodeURIComponent(f.name));
+ x.upload.onprogress=e=>{if(e.lengthComputable){el('progress').value=e.loaded/e.total;note({{js:uploading}} + ' · '+Math.round(e.loaded/e.total*100)+'%')}};
+ x.onloadend=()=>{busy=false;el('progress').hidden=true;lastError=x.status===200?'':x.responseText||{{js:upload_interrupted}};refresh()};x.send(f);refresh();
+}
+for(const attr of ['mode','profile','buffer']){
+ document.querySelectorAll('[data-'+attr+']').forEach(b=>b.onclick=()=>command(attr,b.dataset[attr]));
+}
+document.querySelectorAll('[data-skip]').forEach(b=>b.onclick=()=>command('seek',Math.max(0,Math.min(current.duration,current.position+Number(b.dataset.skip)))));
+for(const id of ['volume','seek','audio','subs','profile','scale','zoom','offset','buffer']){
+ el(id).onchange=e=>{dragging='';command(id,e.target.value)};
+}
+for(const id of ['volume','seek','zoom','offset']){
+ const input=el(id);
+ input.onpointerdown=()=>{dragging=id};
+ input.onpointerup=input.onpointercancel=()=>{dragging=''};
+ input.oninput=()=>{if(id==='volume')el('volVal').textContent=input.value+'%';if(id==='zoom')el('zoomVal').textContent=input.value+'%';if(id==='offset')el('offsetVal').textContent=input.value+' ' + {{js:unit_ms}}};
+}
+el('mute').onclick=()=>command('mute',current.volume===0?'off':'on');
+el('remotePlay').onclick=()=>command('remotePlay');
+el('toggle').onclick=()=>command(current.ready?'pause':'play');
+el('movie').onchange=e=>upload(e.target,false);el('sub').onchange=e=>upload(e.target,true);
+el('clear').onclick=async()=>{if(confirm({{js:confirm_clear}}))try{await request('/clear','POST');lastError='';refresh()}catch(e){note(e.message)}};
+refresh();setInterval(refresh,1400);
+</script></body></html>

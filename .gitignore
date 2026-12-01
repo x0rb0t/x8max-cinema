@@ -1,0 +1,38 @@
+# Android and Gradle output, downloaded sources, device QA and uploaded test files
+.gradle/
+.gradle-home/
+build/
+.cxx/
+.externalNativeBuild/
+captures/
+*.apk
+*.aab
+*.apks
+*.idsig
+*.log
+device-menu.xml
+window_dump.xml
+*.mp4
+*.mkv
+*.mov
+*.srt
+
+# Local SDK, IDE and OS settings
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Signing, pairing and local credentials
+.env
+.env.*
+!.env.example
+.signing/
+keystore.properties
+key.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+adbkey*

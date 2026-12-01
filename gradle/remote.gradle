@@ -1,0 +1,36 @@
+// Use the same strings for the remote and the Android UI. Android selects the generated raw
+// resource using the browser locale supplied to WebRemote for this request.
+import groovy.json.JsonOutput
+import groovy.xml.XmlSlurper
+
+def remoteRes = layout.buildDirectory.dir('generated/remote/res')
+def catalogs = fileTree('src/main/res') { include 'values*/strings.xml' }
+def renderRemote = tasks.register('renderRemote') {
+    inputs.file('web/remote.html')
+    inputs.files(catalogs)
+    inputs.file('gradle/remote.gradle')
+    outputs.dir(remoteRes)
+    doLast {
+        def template = file('web/remote.html').getText('UTF-8')
+        catalogs.each { catalog ->
+            def suffix = catalog.parentFile.name - 'values'
+            def tag = suffix ? suffix.substring(1) : 'en'
+            def strings = new XmlSlurper().parse(catalog).string.collectEntries {
+                [(it.@name.text()): it.text()]
+            }
+            def page = template.replaceAll(/\{\{(js:)?(\w+)\}\}/) { all, js, key ->
+                if (key == 'language') return tag
+                def value = strings[key]
+                if (value == null) throw new GradleException("Missing ${tag} translation: ${key}")
+                if (js) return JsonOutput.toJson(value).replace('<', '\\u003c')
+                return value.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+                            .replace('"', '&quot;').replace("'", '&#39;')
+            }
+            def out = remoteRes.get().file("raw${suffix}/remote.html").asFile
+            out.parentFile.mkdirs()
+            out.setText(page, 'UTF-8')
+        }
+    }
+}
+android.sourceSets.main.res.srcDir(remoteRes)
+tasks.named('preBuild').configure { dependsOn renderRemote }

@@ -1,0 +1,67 @@
+plugins { id 'com.android.application' version '8.12.3' }
+
+def publicRelease = providers.gradleProperty('publicRelease').isPresent()
+android {
+    namespace 'net.x8max.player'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'net.x8max.player'
+        minSdk 28
+        targetSdk 34
+        versionCode 5
+        versionName '0.5'
+        resourceConfigurations += ['en', 'ru', 'es']
+    }
+    signingConfigs.debug { enableV1Signing true; enableV2Signing true; enableV3Signing true }
+    if (publicRelease) {
+        signingConfigs {
+            distribution {
+                storeFile file('.signing/release.p12')
+                storePassword file('.signing/password').text.trim()
+                storeType 'PKCS12'
+                keyAlias 'x8max-cinema'
+                keyPassword storePassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+    splits.abi {
+        enable true
+        reset()
+        include 'armeabi-v7a', 'arm64-v8a'
+        universalApk false
+    }
+    buildTypes.release {
+        minifyEnabled true
+        shrinkResources true
+        signingConfig publicRelease ? signingConfigs.distribution : signingConfigs.debug
+        proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+    }
+    sourceSets.main {
+        manifest.srcFile 'AndroidManifest.xml'
+        java.srcDirs = ['src']
+        assets.srcDirs = ['build/notices']
+        jniLibs.srcDirs = ['build/package/lib']
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+}
+dependencies {
+    implementation 'androidx.media3:media3-exoplayer:1.8.0'
+    implementation 'com.google.zxing:core:3.5.3'
+}
+
+def nativeReceiver = tasks.register('buildReceiver') {
+    inputs.files(fileTree('native'), 'tools/native.sh', 'LICENSE')
+    outputs.files('build/package/lib/armeabi-v7a/libreceiver.so', 'build/package/lib/arm64-v8a/libreceiver.so')
+    outputs.dir('build/notices/licenses')
+    doLast {
+        ['armeabi-v7a', 'arm64-v8a'].each { abi ->
+            exec { commandLine 'bash', 'tools/native.sh', abi }
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn nativeReceiver }
+
+apply from: 'gradle/remote.gradle'
