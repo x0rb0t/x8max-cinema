@@ -10,7 +10,8 @@ remote="/data/local/tmp/x8max-pause-${tmp##*/}.jar"
 trap 'rm -rf "$tmp"; "$adb" shell rm -f "$remote" >/dev/null' EXIT
 mkdir -p "$tmp/classes"
 "${JAVA_HOME:+$JAVA_HOME/bin/}javac" --release 8 -cp "$platform" -d "$tmp/classes" \
-  src/net/x8max/player/PcmOutput.java tests/AudioPauseProbe.java
+  src/net/x8max/player/PcmClock.java src/net/x8max/player/PcmOutput.java tests/{PcmClockProbe,AudioPauseProbe}.java
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$tmp/classes" net.x8max.player.PcmClockProbe
 "$sdk/build-tools/35.0.0/d8" --min-api 28 --lib "$platform" --output "$tmp/probe.jar" \
   "$tmp"/classes/net/x8max/player/*.class
 "$adb" push "$tmp/probe.jar" "$remote"

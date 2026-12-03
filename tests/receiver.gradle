@@ -1,0 +1,9 @@
+allprojects {
+    plugins.withId('com.android.application') {
+        androidComponents.finalizeDsl { dsl ->
+            dsl.buildTypes.getByName('debug').applicationIdSuffix = '.probe'
+            dsl.defaultConfig.testInstrumentationRunner = 'net.x8max.player.AirMediaProbe'
+            dsl.sourceSets.getByName('androidTest').java.srcDir(new File(projectDir, 'tests/receiver'))
+        }
+    }
+}

@@ -10,7 +10,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONObject;
 
 /** Single-request HTTP/1.1 connections and fixed, authenticated routes on the local interface. */
@@ -19,6 +18,7 @@ final class WebRemote implements AutoCloseable {
     String state(Resources language) throws Exception;
     void command(String cmd, String value, Resources language) throws Exception;
     void beforeReplace();
+    void replacementFailed() throws Exception;
     void uploaded(boolean sub, String name);
   }
   final String token;
@@ -30,7 +30,6 @@ final class WebRemote implements AutoCloseable {
   private final ThreadPoolExecutor pool =
       new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(4));
   private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
-  private final AtomicBoolean changing = new AtomicBoolean();
   WebRemote(Context context, InetAddress addr, byte[] icon, Library files, Actions actions,
       android.content.SharedPreferences prefs) throws IOException {
     this.files = files;
@@ -150,7 +149,7 @@ final class WebRemote implements AutoCloseable {
           return;
         }
         if (path.equals("/movie") || path.equals("/subtitle") || path.equals("/clear")) {
-          if (!changing.compareAndSet(false, true)) {
+          if (!files.changing.compareAndSet(false, true)) {
             message(out, 409, language.getString(R.string.upload_busy));
             return;
           }
@@ -166,8 +165,12 @@ final class WebRemote implements AutoCloseable {
               files.receive(language, sub, n, in, actions::beforeReplace);
               actions.uploaded(sub, name);
             }
+          } catch (Exception e) {
+            if (!path.equals("/subtitle"))
+              actions.replacementFailed();
+            throw e;
           } finally {
-            changing.set(false);
+            files.changing.set(false);
           }
         } else if (path.startsWith("/cmd/")) {
           String[] pair = path.substring(5).split("\\?", 2);

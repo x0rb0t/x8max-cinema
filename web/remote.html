@@ -84,6 +84,7 @@ el('pair').onsubmit=e=>{e.preventDefault();key=el('keyInput').value.trim().split
 
 let busy=false,current={},lastError='',reading=false;
 function note(s){el('notice').textContent=s}
+function canPause(s){return typeof s.canPause==='boolean'?s.canPause:s.ready&&s.playerState!==1&&s.playerState!==4}
 async function request(path,method='GET'){
  const c=new AbortController(),timer=setTimeout(()=>c.abort(),4500);
  try{
@@ -128,7 +129,7 @@ async function refresh(){
  el('subAction').hidden=!s.file;el('clear').hidden=!s.file;
  el('file').textContent=s.file||{{js:no_movie}};el('choose').textContent=s.file?{{js:replace_movie}}:{{js:upload_movie}};
  el('clear').disabled=busy||!s.file;el('sub').disabled=busy||!s.file;el('movie').disabled=busy;
- el('playback').hidden=s.mode!=='film'||!s.file;el('toggle').textContent=s.ready?{{js:pause}}:{{js:play}};
+ el('playback').hidden=s.mode!=='film'||!s.file;el('toggle').textContent=canPause(s)?{{js:pause}}:{{js:play}};
  el('time').textContent=fmt(s.position)+' / '+fmt(s.duration);el('seek').max=s.duration||1;setField('seek',s.position);
  tracks('audio',s.audio,false);tracks('subs',s.subs,true);
  for(const id of ['profile','scale','zoom','offset','buffer'])setField(id,s[id]);
@@ -164,7 +165,7 @@ for(const id of ['volume','seek','zoom','offset']){
 }
 el('mute').onclick=()=>command('mute',current.volume===0?'off':'on');
 el('remotePlay').onclick=()=>command('remotePlay');
-el('toggle').onclick=()=>command(current.ready?'pause':'play');
+el('toggle').onclick=()=>command(canPause(current)?'pause':'play');
 el('movie').onchange=e=>upload(e.target,false);el('sub').onchange=e=>upload(e.target,true);
 el('clear').onclick=async()=>{if(confirm({{js:confirm_clear}}))try{await request('/clear','POST');lastError='';refresh()}catch(e){note(e.message)}};
 refresh();setInterval(refresh,1400);

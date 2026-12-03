@@ -4,11 +4,13 @@ import android.content.res.Resources;
 import java.io.*;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** All mutations serialize on this object. Names supplied by clients never become paths. */
 final class Library {
   static final long MOVIE_LIMIT = 2_000_000_000L, SUB_LIMIT = 2_000_000L, RESERVE = 128L << 20;
   final File dir, movie;
+  final AtomicBoolean changing = new AtomicBoolean();
   Library(File dir, Resources language) throws IOException {
     this.dir = dir;
     if (!dir.isDirectory() && !dir.mkdirs())

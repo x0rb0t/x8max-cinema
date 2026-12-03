@@ -1,0 +1,304 @@
+--- httpd.c
++++ httpd.c
+@@ -24,4 +24,6 @@
+
+ #include "httpd.h"
++#include "x8_session.h"
++#include <netinet/tcp.h>
+ #include "netutils.h"
+ #include "http_request.h"
+@@ -45,4 +47,6 @@
+     http_request_t *request;
+     int pending_remove;
++    char prefix[8];
++    size_t prefix_len;
+ };
+ typedef struct http_connection_s http_connection_t;
+@@ -270,4 +274,14 @@
+
+     httpd->open_connections++;
++    /* Detect a sender that leaves Wi-Fi without closing its RTSP socket. TCP probes
++     * preserve silent but reachable clients, including paused and audio-only sessions. */
++    int enabled = 1, idle = 10, interval = 3, probes = 3;
++    struct timeval send_timeout = {1, 0};
++    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
++    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
++    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
++    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
++    httpd->connections[i].prefix_len = 0;
+     httpd->connections[i].socket_fd = fd;
+     httpd->connections[i].connected = 1;
+@@ -406,5 +420,7 @@
+                 continue;
+             }
+-            if (httpd->connections[i].pending_remove) {
++            if (httpd->connections[i].pending_remove ||
++                (httpd->connections[i].type == CONNECTION_TYPE_RAOP &&
++                 x8_connection_failed(httpd->connections[i].user_data))) {
+                 httpd_remove_connection(httpd, &httpd->connections[i], 0);
+                 continue;
+@@ -459,4 +475,23 @@
+                 continue;
+             }
++
++            /* A split request line must yield to other sockets and to shutdown. */
++            size_t prefix_len = connection->prefix_len;
++            memcpy(buffer, connection->prefix, prefix_len);
++            int ret = recv(connection->socket_fd, buffer + prefix_len, sizeof(buffer) - prefix_len - 1, MSG_DONTWAIT);
++            if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
++                continue;
++            }
++            if (ret <= 0) {
++                httpd_remove_connection(httpd, connection, ret < 0 ? errno : 0);
++                continue;
++            }
++            recv_datalen = (int)prefix_len + ret;
++            if (!connection->request && recv_datalen < 8) {
++                connection->prefix_len = recv_datalen;
++                memcpy(connection->prefix, buffer, recv_datalen);
++                continue;
++            }
++            connection->prefix_len = 0;
+
+             /* If not in the middle of request, allocate one */
+@@ -496,48 +531,6 @@
+             /* reverse-http responses from the client must not be sent to the llhttp parser:
+              * such messages start with "HTTP/1.1" (or sometimes with "EVENT/1.0")  */
+-            if (new_request) {
+-                int readstart = 0;
+-                new_request = 0;
+-                while (readstart < 8) {
+-                    int ret = recv(connection->socket_fd, buffer + readstart, sizeof(buffer) - readstart, 0);
+-                    if (ret == 0) {
+-                        logger_log(httpd->logger, LOGGER_DEBUG, "client closed connection on socket %d",
+-                                   connection->socket_fd);
+-                        httpd_remove_connection(httpd, connection, 0);
+-                        break;
+-                    } else if (ret == -1) {
+-                        if (errno == SOCKET_ERRORNAME(EAGAIN) || errno == SOCKET_ERRORNAME(EWOULDBLOCK) || errno == SOCKET_ERRORNAME(EINTR)) {
+-                            continue;
+-                        } else {
+-                            httpd_remove_connection(httpd, connection, SOCKET_GET_ERROR());
+-                            break;
+-                        }
+-                    } else {
+-                        readstart += ret;
+-                        recv_datalen = readstart;
+-                    }
+-                }
+-                if (connection->socket_fd == -1) {
+-                    /* connection was removed */
+-                    continue;
+-                }
+-                if (!memcmp(buffer, http, 8) || !memcmp(buffer, event, 8)) {
+-                    http_request_set_reverse(connection->request);
+-                }
+-            } else {
+-                int ret = recv(connection->socket_fd, buffer, sizeof(buffer), 0);
+-                if (ret == 0) {
+-                    httpd_remove_connection(httpd, connection, 0);
+-                    continue;
+-                } else if (ret == -1) {
+-                    if (errno == SOCKET_ERRORNAME(EAGAIN) || errno == SOCKET_ERRORNAME(EWOULDBLOCK) || errno == SOCKET_ERRORNAME(EINTR)) {
+-                        continue;
+-                    } else {
+-                        httpd_remove_connection(httpd, connection, SOCKET_GET_ERROR());
+-                        continue;
+-                    }
+-                } else {
+-                    recv_datalen = ret;
+-                }
++            if (new_request && (!memcmp(buffer, http, 8) || !memcmp(buffer, event, 8))) {
++                http_request_set_reverse(connection->request);
+             }
+             if (http_request_is_reverse(connection->request)) {
+@@ -604,5 +597,5 @@
+                     }
+
+-                    if (http_response_get_disconnect(response)) {
++                    if (written != datalen || http_response_get_disconnect(response)) {
+                         logger_log(httpd->logger, LOGGER_INFO, "Disconnecting on software request");
+                         httpd_remove_connection(httpd, connection, 0);
+@@ -723,5 +716,5 @@
+
+     MUTEX_LOCK(httpd->run_mutex);
+-    if (!httpd->running || httpd->joined) {
++    if (httpd->joined) {
+         MUTEX_UNLOCK(httpd->run_mutex);
+         return;
+--- raop.c
++++ raop.c
+@@ -21,4 +21,5 @@
+
+ #include "raop.h"
++#include "x8_session.h"
+ #include "raop_rtp.h"
+ #include "pairing.h"
+@@ -120,4 +121,5 @@
+     bool authenticated;
+     bool have_active_remote;
++    char dacp_id[17], remote_token[11];
+ };
+ typedef struct raop_conn_s raop_conn_t;
+@@ -268,5 +270,7 @@
+     hls_request =  (host && !cseq && !client_session_id);
+
+-    if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
++    /* Read-only discovery requests can share a socket with a later handshake. */
++    bool probe = !strcmp(method, "OPTIONS") || (!strcmp(method, "GET") && !strncmp(url, "/info", 5));
++    if (conn->connection_type == CONNECTION_TYPE_UNKNOWN && !probe) {
+         if (cseq || ble) {
+             if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
+@@ -338,12 +342,17 @@
+     }
+
+-    if (!conn->have_active_remote) {
+-        const char *active_remote = http_request_get_header(request, "Active-Remote");
+-        if (active_remote) {
++    if (!conn->have_active_remote && cseq) {
++        const char *id = http_request_get_header(request, "DACP-ID");
++        const char *key = http_request_get_header(request, "Active-Remote");
++        if (id && key && *id && *key && strlen(id) < sizeof(conn->dacp_id) &&
++            strlen(key) < sizeof(conn->remote_token) &&
++            strspn(id, "0123456789abcdefABCDEF") == strlen(id) && strspn(key, "0123456789") == strlen(key)) {
++            strcpy(conn->dacp_id, id);
++            strcpy(conn->remote_token, key);
++        }
++        if (conn->connection_type == CONNECTION_TYPE_RAOP && *conn->dacp_id) {
+             conn->have_active_remote = true;
+-            if (raop->callbacks.export_dacp) {
+-                const char *dacp_id = http_request_get_header(request, "DACP-ID");
+-                raop->callbacks.export_dacp(raop->callbacks.cls, active_remote, dacp_id);
+-            }
++            x8_remote_offer(raop->callbacks.cls, conn, conn->remote, conn->remotelen, conn->zone_id,
++                            conn->dacp_id, conn->remote_token);
+         }
+     }
+@@ -544,4 +553,10 @@
+ }
+
++/* Only the HTTP owner thread removes connections and joins their media workers. */
++bool x8_connection_failed(void *ptr) {
++    raop_conn_t *conn = ptr;
++    return conn->raop_ntp && x8_take_media_failure(conn->raop->callbacks.cls);
++}
++
+ static void
+ conn_destroy(void *ptr) {
+@@ -562,5 +577,6 @@
+         raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
+     }
+-    if (conn->raop_ntp) {
++    bool had_media = conn->raop_ntp != NULL;
++    if (had_media) {
+         raop_ntp_destroy(conn->raop_ntp);
+     }
+@@ -570,4 +586,10 @@
+     }
+
++    if (had_media) {
++        x8_media_ended(raop->callbacks.cls);
++    }
++    if (conn->have_active_remote) {
++        x8_remote_end(raop->callbacks.cls, conn);
++    }
+     free(conn->local);
+     free(conn->remote);
+@@ -698,5 +698,5 @@
+     if (raop) {
+         raop_destroy_airplay_video(raop, -1);
+-        raop_stop_httpd(raop);
++        if (raop->httpd) raop_stop_httpd(raop);
+         pairing_destroy(raop->pairing);
+         httpd_destroy(raop->httpd);
+--- raop_handlers.h
++++ raop_handlers.h
+@@ -1285,4 +1285,5 @@
+             /* Stop our audio RTP session */
+             raop_rtp_stop(conn->raop_rtp);
++            if (raop->callbacks.audio_flush) raop->callbacks.audio_flush(raop->callbacks.cls);
+             /* stop any  coverart rendering */
+             if (raop->callbacks.audio_stop_coverart_rendering) {
+@@ -1301,4 +1302,6 @@
+         }
+     } else {
++        /* A complete teardown relinquishes the owner after the response is sent. */
++        http_response_set_disconnect(response, 1);
+         /* Destroy our sessions */
+         if (conn->raop_rtp) {
+--- raop_rtp_mirror.c
++++ raop_rtp_mirror.c
+@@ -17,4 +17,5 @@
+
+ #include "raop_rtp_mirror.h"
++#include "x8_session.h"
+
+ #include <stdlib.h>
+@@ -311,5 +312,5 @@
+                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
+                            "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
+-                FD_CLR(stream_fd, &rfds);
++                CLOSESOCKET(stream_fd);
+                 stream_fd = -1;
+                 continue;
+@@ -612,5 +613,5 @@
+                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror: unidentified extra header data  %f, %f", unknown_w, unknown_h);
+                 if (raop_rtp_mirror->callbacks.video_report_size) {
+-                    raop_rtp_mirror->callbacks.video_report_size(raop_rtp_mirror->callbacks.cls, &width_source, &height_source, &width, &height);
++                    x8_geometry(raop_rtp_mirror->callbacks.cls, width_source, height_source, unknown_w, unknown_h, width, height);
+                 }
+                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror width_source = %f height_source = %f width = %f height = %f",
+@@ -836,4 +837,6 @@
+         }
+     }
++    free(payload);
++    free(sps_pps);
+     /* Close the stream file descriptor */
+     if (stream_fd != -1) {
+@@ -843,4 +846,6 @@
+     // Ensure running reflects the actual state
+     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
++    /* An explicit stop sets running to zero before joining this worker. */
++    if (raop_rtp_mirror->running) conn_reset = true;
+     raop_rtp_mirror->running = false;
+     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+@@ -852,10 +857,4 @@
+     if (conn_reset&& raop_rtp_mirror->callbacks.conn_reset) {
+         raop_rtp_mirror->callbacks.conn_reset(raop_rtp_mirror->callbacks.cls, 1);
+-    }
+-
+-    if (unsupported_codec) {
+-        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+-        raop_rtp_mirror_stop(raop_rtp_mirror);
+-        raop_rtp_mirror->callbacks.video_reset(raop_rtp_mirror->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
+     }
+
+@@ -940,5 +939,5 @@
+      * joined (should never be while still running) */
+     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
+-    if (!raop_rtp_mirror->running || raop_rtp_mirror->joined) {
++    if (raop_rtp_mirror->joined) {
+         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+         return;
+--- raop_rtp.c
++++ raop_rtp.c
+@@ -807,5 +807,5 @@
+      * joined (should never be while still running) */
+     MUTEX_LOCK(raop_rtp->run_mutex);
+-    if (!raop_rtp->running || raop_rtp->joined) {
++    if (raop_rtp->joined) {
+         MUTEX_UNLOCK(raop_rtp->run_mutex);
+         return;
+--- raop_ntp.c
++++ raop_ntp.c
+@@ -389,5 +389,8 @@
+         clock_gettime(CLOCK_REALTIME, &wait_time);
+         wait_time.tv_sec += 3;
+-        pthread_cond_timedwait(&raop_ntp->wait_cond, &raop_ntp->wait_mutex, &wait_time);
++        MUTEX_LOCK(raop_ntp->run_mutex);
++        int running = raop_ntp->running;
++        MUTEX_UNLOCK(raop_ntp->run_mutex);
++        if (running) pthread_cond_timedwait(&raop_ntp->wait_cond, &raop_ntp->wait_mutex, &wait_time);
+         MUTEX_UNLOCK(raop_ntp->wait_mutex);
+     }

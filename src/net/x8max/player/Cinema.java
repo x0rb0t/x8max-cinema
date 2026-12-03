@@ -67,13 +67,14 @@ public final class Cinema extends Activity implements WebRemote.Actions {
   private int messageId;
   private Object[] messageArgs = {};
   private String mode = "home", url = "", scale;
-  private int zoom, offset, buffer, sw = 16, sh = 9, ax, ay, aw = 16, ah = 9, generation;
+  private int zoom, offset, buffer, sw = 16, sh = 9, ax, ay, aw = 16, ah = 9;
+  private volatile int generation;
   private float pixelRatio = 1;
   private boolean replacing, visible;
   private long position;
   private boolean desiredPlay = true;
   private final Runnable hideControls = () -> {
-    if (controls != null && (air != null || (film != null && film.player.isPlaying())))
+    if (controls != null && ((mode.equals("air") && air != null) || (film != null && film.player.isPlaying())))
       controls.setVisibility(View.GONE);
   };
   @Override
@@ -93,6 +94,8 @@ public final class Cinema extends Activity implements WebRemote.Actions {
     position = prefs.getLong("position", 0);
     try {
       files = new Library(new File(getFilesDir(), "library"), getResources());
+      // Serve the original WebP that the launcher also uses.
+      //noinspection ResourceType
       icon = readBytes(getResources().openRawResource(R.drawable.projector_icon));
     } catch (IOException e) {
       throw new IllegalStateException(e);
@@ -122,7 +125,10 @@ public final class Cinema extends Activity implements WebRemote.Actions {
       return out.toByteArray();
     }
   }
+  private final Runnable retryWeb = this::refreshWeb;
+  private int webBackoff = 1000;
   private void refreshWeb() {
+    main.removeCallbacks(retryWeb);
     if (isDestroyed() || isFinishing())
       return;
     LinkProperties p = network.getLinkProperties(network.getActiveNetwork());
@@ -144,8 +150,11 @@ public final class Cinema extends Activity implements WebRemote.Actions {
       try {
         web = new WebRemote(this, local, icon, files, this, prefs);
         url = web.address();
+        webBackoff = 1000;
       } catch (IOException e) {
-        android.util.Log.e("X8Web", "bind", e);
+        android.util.Log.w("X8Web", "Retrying bind", e);
+        main.postDelayed(retryWeb, webBackoff);
+        webBackoff = Math.min(30000, webBackoff * 2);
       }
     updateQr();
   }
@@ -153,6 +162,7 @@ public final class Cinema extends Activity implements WebRemote.Actions {
   protected void onStart() {
     super.onStart();
     visible = true;
+    ensureReceiver();
     startMedia();
   }
   @Override
@@ -169,6 +179,8 @@ public final class Cinema extends Activity implements WebRemote.Actions {
     if (web != null)
       web.close();
     releaseMedia();
+    receiverGeneration++;
+    if (air != null) { air.close(); air = null; }
     super.onDestroy();
   }
   @Override
@@ -248,7 +260,7 @@ public final class Cinema extends Activity implements WebRemote.Actions {
     menu.setPadding(0, 0, d(26), 0);
     wrap.addView(menu, new LinearLayout.LayoutParams(0, -1, 1.08f));
     TextView title = text("X8Max Cinema", 31, PAPER);
-    title.setTypeface(Typeface.create("sans-serif-medium", 0));
+    title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
     row(menu, title, 46);
     Button first = button("AirPlay", () -> switchMode("air"));
     row(menu, first, 45);
@@ -363,11 +375,7 @@ public final class Cinema extends Activity implements WebRemote.Actions {
     }
     main.removeCallbacks(hideControls);
     releaseFilm();
-    if (air != null) {
-      AirReceiver old = air;
-      air = null;
-      old.close();
-    }
+    if (air != null) air.setSurface(null);
   }
   private void videoScreen() {
     stage = new FrameLayout(this);
@@ -440,7 +448,7 @@ public final class Cinema extends Activity implements WebRemote.Actions {
       addControl(getString(R.string.subtitles), () -> tracksDialog(C.TRACK_TYPE_TEXT));
     } else {
       remotePlayButton = addControl(getString(R.string.play_pause), this::transportFromRemote);
-      remotePlayButton.setEnabled(false);
+      remotePlayButton.setEnabled(air != null && air.remote.available());
       frameButton = addControl(profileLabel(), () -> setProfile(!fullscreenProfile));
       addControl("▼ " + getString(R.string.buffer), this::cycleBuffer);
       addControl(getString(R.string.scale), this::scaleDialog);
@@ -609,44 +617,69 @@ public final class Cinema extends Activity implements WebRemote.Actions {
       surface.setLayoutParams(p);
     }
   }
+  private int receiverGeneration, startBackoff = 1000;
+  private final Runnable retryReceiver = this::ensureReceiver;
+  private void ensureReceiver() {
+    if (air != null || !visible || isFinishing() || isDestroyed())
+      return;
+    main.removeCallbacks(retryReceiver);
+    int owner = ++receiverGeneration;
+    try {
+      air = new AirReceiver(this, new AirReceiver.Events() {
+        public void transportChanged() {
+          if (owner == receiverGeneration && mode.equals("air") && remotePlayButton != null)
+            remotePlayButton.setEnabled(air != null && air.remote.available());
+        }
+        public void transportNotice(int id) {
+          if (owner == receiverGeneration && mode.equals("air"))
+            showFeedback(getString(id));
+        }
+        public void shape(int w, int h, int x, int y, int activeW, int activeH) {
+          final int epoch = generation;
+          main.post(() -> {
+            if (owner != receiverGeneration || epoch != generation || !mode.equals("air"))
+              return;
+            sw = aw = w;
+            sh = ah = h;
+            ax = ay = 0;
+            if ((x > 0 || y > 0) && x + activeW <= w && y + activeH <= h) {
+              ax = x;
+              ay = y;
+              aw = activeW;
+              ah = activeH;
+            }
+            layoutVideo();
+          });
+        }
+        public void notice(int id, Object... args) {
+          final int epoch = generation;
+          main.post(() -> {
+            if (owner == receiverGeneration && epoch == generation && mode.equals("air"))
+              banner(id, args);
+          });
+        }
+      }, offset, buffer, airVolume);
+      startBackoff = 1000;
+      if (mode.equals("air") && mediaSurface != null && mediaSurface.isValid())
+        air.setSurface(mediaSurface);
+    } catch (RuntimeException | UnsatisfiedLinkError e) {
+      android.util.Log.w("X8Cinema", "AirPlay listener startup", e);
+      if (mode.equals("air"))
+        banner(R.string.receiver_error);
+      main.postDelayed(retryReceiver, startBackoff);
+      startBackoff = Math.min(30000, startBackoff * 2);
+    }
+  }
   private void startMedia() {
     if (!visible || mediaSurface == null || !mediaSurface.isValid())
       return;
     final int epoch = generation;
     try {
-      if (mode.equals("air") && air == null) {
-        air = new AirReceiver(this, mediaSurface, new AirReceiver.Events() {
-          public void transportChanged() {
-            if (epoch == generation && remotePlayButton != null)
-              remotePlayButton.setEnabled(air != null && air.remote.available());
-          }
-          public void transportNotice(int id) {
-            if (epoch == generation)
-              showFeedback(getString(id));
-          }
-          public void shape(int w, int h, int x, int y, int activeW, int activeH) {
-            main.post(() -> {
-              if (epoch != generation)
-                return;
-              sw = aw = w;
-              sh = ah = h;
-              ax = ay = 0;
-              if ((x > 0 || y > 0) && x + activeW <= w && y + activeH <= h) {
-                ax = x;
-                ay = y;
-                aw = activeW;
-                ah = activeH;
-              }
-              layoutVideo();
-            });
-          }
-          public void notice(int id, Object... args) {
-            main.post(() -> {
-              if (epoch == generation)
-                banner(id, args);
-            });
-          }
-        }, offset, buffer, airVolume);
+      if (mode.equals("air")) {
+        if (air != null) {
+          air.setSurface(mediaSurface);
+          if (remotePlayButton != null) remotePlayButton.setEnabled(air.remote.available());
+        }
       } else if (mode.equals("film") && film == null && !replacing && files.movie.isFile()) {
         film = new Film(this, files, prefs, mediaSurface, new Player.Listener() {
           public void onVideoSizeChanged(VideoSize s) {
@@ -685,13 +718,16 @@ public final class Cinema extends Activity implements WebRemote.Actions {
               }
             }
           }
-          public void onIsPlayingChanged(boolean playing) {
-            if (playButton != null)
-              playButton.setText(playing ? getString(R.string.pause) : getString(R.string.play));
+          public void onEvents(Player player, Player.Events events) {
+            if (film != null && film.player == player && playButton != null
+                && events.containsAny(Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED))
+              playButton.setText(film.pauseOnToggle() ? R.string.pause : R.string.play);
           }
           public void onPlayerError(PlaybackException e) {
-            if (film != null && epoch == generation)
+            if (film != null && epoch == generation) {
               banner(R.string.playback_error, e.getErrorCodeName());
+              showControls();
+            }
           }
         }, offset);
         filmVolume.attach(film.player::setVolume);
@@ -699,19 +735,32 @@ public final class Cinema extends Activity implements WebRemote.Actions {
         film.load(position, desiredPlay);
       }
     } catch (RuntimeException | UnsatisfiedLinkError e) {
+      if (mode.equals("film")) {
+        if (film != null) {
+          Film failed = film;
+          film = null;
+          filmVolume.attach(null);
+          failed.player.release();
+        }
+        playButton.setText(R.string.play);
+        showControls();
+      }
       banner(R.string.start_error, e.getMessage());
       android.util.Log.e("X8Cinema", "media", e);
     }
   }
   private void toggle() {
-    if (film == null)
-      return;
-    if (film.player.getPlayWhenReady() && film.player.getPlaybackState() != Player.STATE_ENDED)
+    if (film != null && film.pauseOnToggle())
       film.player.pause();
-    else {
-      if (film.player.getPlaybackState() == Player.STATE_ENDED)
-        film.player.seekTo(0);
-      film.player.play();
+    else
+      playFilm();
+  }
+  private void playFilm() {
+    if (film != null)
+      film.play();
+    else if (mode.equals("film") && files.movie.isFile()) {
+      desiredPlay = true;
+      startMedia();
     }
   }
   private void seekBy(long diff) {
@@ -721,6 +770,7 @@ public final class Cinema extends Activity implements WebRemote.Actions {
   private void tracksDialog(int type) {
     if (film == null)
       return;
+    Film shownFilm = film;
     try {
       JSONArray a = film.tracks(getResources(), type);
       List<String> labels = new ArrayList<>(), ids = new ArrayList<>();
@@ -742,8 +792,13 @@ public final class Cinema extends Activity implements WebRemote.Actions {
               type == C.TRACK_TYPE_TEXT ? getString(R.string.subtitles) : getString(R.string.audio_track))
           .setSingleChoiceItems(labels.toArray(new String[0]), selected,
               (dlg, i) -> {
-                if (film != null)
-                  film.select(getResources(), type, ids.get(i));
+                if (film == shownFilm) {
+                  try {
+                    shownFilm.select(getResources(), type, ids.get(i));
+                  } catch (IllegalArgumentException e) {
+                    Toast.makeText(this, R.string.track_unavailable, Toast.LENGTH_SHORT).show();
+                  }
+                }
                 dlg.dismiss();
               })
           .show();
@@ -1015,7 +1070,11 @@ public final class Cinema extends Activity implements WebRemote.Actions {
                    .put("audio", film == null ? new JSONArray() : film.tracks(language, C.TRACK_TYPE_AUDIO))
                    .put("subs", film == null ? new JSONArray() : film.tracks(language, C.TRACK_TYPE_TEXT))
                    .put("ready", film != null && film.player.getPlayWhenReady())
+                   .put("canPause", film != null && film.pauseOnToggle())
                    .put("playerState", film == null ? 0 : film.player.getPlaybackState())
+                   .put("airPort", air == null ? 0 : air.listenPort)
+                   .put("lateVideoDrops", air == null ? 0 : air.droppedVideo)
+                   .put("mediaRecoveries", air == null ? 0 : air.recoveries)
                    .put("videoFrames", air == null ? 0 : air.videoFrames)
                    .put("missed", air == null ? 0 : air.missedInputs)
                    .put("audioPackets", air == null ? 0 : air.audioPackets)
@@ -1056,8 +1115,7 @@ public final class Cinema extends Activity implements WebRemote.Actions {
           toggle();
           break;
         case "play":
-          if (film != null)
-            film.player.play();
+          playFilm();
           break;
         case "pause":
           if (film != null)
@@ -1105,6 +1163,20 @@ public final class Cinema extends Activity implements WebRemote.Actions {
     } catch (Exception e) {
       throw new IllegalStateException(e);
     }
+  }
+  @Override
+  public void replacementFailed() throws Exception {
+    onMain(() -> {
+      if (replacing) {
+        replacing = false;
+        if (mode.equals("film")) {
+          banner(R.string.upload_interrupted);
+          if (files.movie.isFile())
+            startMedia();
+        }
+      }
+      return null;
+    });
   }
   @Override
   public void uploaded(boolean sub, String name) {

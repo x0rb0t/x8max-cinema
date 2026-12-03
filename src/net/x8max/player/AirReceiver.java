@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.media.*;
 import android.net.nsd.*;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.util.Log;
 import android.view.Surface;
@@ -14,6 +16,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.locks.LockSupport;
+import net.x8max.player.EncodedQueue.Unit;
 
 /** Native transport owns compressed packet memory only for the duration of packet(). */
 final class AirReceiver implements AutoCloseable {
@@ -31,39 +35,64 @@ final class AirReceiver implements AutoCloseable {
   private native byte[] txt(long h, boolean air);
   private native void closeNative(long h);
   private final Events events;
-  private final Surface surface;
+  private Surface surface;
+  private final Object packets = new Object();
+  private final Handler main = new Handler(Looper.getMainLooper());
+  private boolean displaying; // guarded by packets
+  private final MirrorFrames mirror = new MirrorFrames();
+  private final RecentAudio recentAudio = new RecentAudio();
+  private final EncodedQueue pictures = mirror.queue, sounds = recentAudio.queue;
+  private static final int[] DEFAULT_SHAPE = {1280, 720, 0, 0, 1280, 720};
+  // Shape arrays are immutable snapshots shared by all packets in the same display configuration.
+  private int[] incomingShape = DEFAULT_SHAPE, decoderShape;
+  private static final class ShapeChange {
+    final long pts;
+    final int[] shape;
+    ShapeChange(long pts, int[] shape) {
+      this.pts = pts;
+      this.shape = shape;
+    }
+  }
+  private final ArrayDeque<ShapeChange> shapeChanges = new ArrayDeque<>();
+  final int listenPort;
+  private long videoRetry, audioRetry;
+  volatile long droppedVideo, recoveries;
+  private int pendingVideo = -1;
+  private long pendingVideoPts;
   private final NsdManager nsd;
-  private final ArrayList<NsdManager.RegistrationListener> publications = new ArrayList<>();
+  private final ArrayList<Publication> publications = new ArrayList<>();
   private long handle;
   private volatile boolean live = true;
-  private Thread pump;
+  private volatile Thread pump;
+  private volatile long lastPacketNs;
   private MediaCodec video, audio;
   private PcmOutput output;
   private final SharedPreferences prefs;
   private final PlaybackVolume volume;
   final MacTransport remote;
   private final MediaCodec.BufferInfo vi = new MediaCodec.BufferInfo(), ai = new MediaCodec.BufferInfo();
-  private int width = 1280, height = 720, audioType = -1, pendingAudio = -1, pendingOffset;
+  private int audioType = -1, pendingAudio = -1, pendingOffset;
   private boolean waitForKey = true;
-  private String lastError = "";
+  private String lastVideoError = "", lastAudioError = "";
+  private long lastVideoInputPts, videoRecoveryThrough = Long.MIN_VALUE;
   private int offsetMs, bufferMs;
-  private boolean catchingUpVideo;
+
   volatile int underruns;
   volatile long audioPackets, videoFrames, missedInputs;
-  private boolean gotVideo;
+  private volatile boolean gotVideo;
   private long clockShiftNs = Long.MIN_VALUE;
   private long presentationTime(long pts) {
-    long now = System.nanoTime(), due = pts + wallToMono;
+    long now = System.nanoTime(), due = now + (pts - System.currentTimeMillis() * 1_000_000L);
     if (pts <= 0 || Math.abs(due - now) > 5_000_000_000L)
       return now;
     if (clockShiftNs == Long.MIN_VALUE)
       clockShiftNs = now - due;
     return due + clockShiftNs;
   }
-  private final long wallToMono = System.nanoTime() - System.currentTimeMillis() * 1000000L;
-  AirReceiver(Context c, Surface s, Events events, int offset, int buffer, PlaybackVolume volume) {
+
+  AirReceiver(Context c, Events events, int offset, int buffer, PlaybackVolume volume) {
     this.events = events;
-    surface = s;
+
     offsetMs = offset;
     bufferMs = buffer;
     nsd = (NsdManager) c.getSystemService(Context.NSD_SERVICE);
@@ -80,6 +109,7 @@ final class AirReceiver implements AutoCloseable {
     handle = open(raw, new File(c.getFilesDir(), "pairing.pem").getPath());
     if (handle == 0)
       throw new IllegalStateException(c.getString(R.string.receiver_error));
+    listenPort = port(handle);
     try {
       advertise("X8Max Cinema", "_airplay._tcp.", true);
       advertise(id + "@X8Max Cinema", "_raop._tcp.", false);
@@ -94,7 +124,7 @@ final class AirReceiver implements AutoCloseable {
     NsdServiceInfo s = new NsdServiceInfo();
     s.setServiceName(name);
     s.setServiceType(type);
-    s.setPort(port(handle));
+    s.setPort(listenPort);
     byte[] data = txt(handle, air);
     for (int i = 0; i < data.length;) {
       int n = data[i++] & 255;
@@ -103,36 +133,99 @@ final class AirReceiver implements AutoCloseable {
       int eq = v.indexOf('=');
       s.setAttribute(v.substring(0, eq), v.substring(eq + 1));
     }
-    NsdManager.RegistrationListener l = new NsdManager.RegistrationListener() {
-      public void onServiceRegistered(NsdServiceInfo info) {
-        if (air && live)
-          events.notice(R.string.air_service, info.getServiceName());
-      }
-      public void onRegistrationFailed(NsdServiceInfo info, int code) {
-        if (live)
-          events.notice(R.string.bonjour_error, code);
-      }
-      public void onServiceUnregistered(NsdServiceInfo info) {}
-      public void onUnregistrationFailed(NsdServiceInfo info, int code) {}
-    };
-    nsd.registerService(s, NsdManager.PROTOCOL_DNS_SD, l);
-    publications.add(l);
+    Publication pub = new Publication(s, air);
+    publications.add(pub);
+    pub.register();
   }
-  private synchronized void geometry(int sw, int sh, int x, int y, int w, int h) {
-    if (!live)
-      return;
-    // The encoded raster and active rectangle can differ when a Mac enters fullscreen.
-    // Keep decoder dimensions and display adjustment independent.
-    if (width != sw || height != sh) {
-      pictures.clear();
-      releaseCodec(video);
-      video = null;
-      waitForKey = true;
+  private final class Publication implements NsdManager.RegistrationListener {
+    final NsdServiceInfo info;
+    final boolean airplay;
+    private boolean registered;
+    private int backoff = 1000;
+    private final Runnable retry = this::register;
+    Publication(NsdServiceInfo info, boolean airplay) {
+      this.info = info;
+      this.airplay = airplay;
     }
-    width = sw;
-    height = sh;
-    events.shape(sw, sh, x, y, w, h);
-    Log.i("X8Geometry", sw + "x" + sh + " active=" + w + "x" + h + " at " + x + "," + y);
+    void register() {
+      if (!live || registered)
+        return;
+      try {
+        nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, this);
+        registered = true;
+      } catch (RuntimeException e) {
+        Log.w("X8Bonjour", "Register", e);
+        failed(NsdManager.FAILURE_INTERNAL_ERROR);
+      }
+    }
+    void failed(int reason) {
+      registered = false;
+      if (!live)
+        return;
+      Log.w("X8Bonjour", info.getServiceType() + " registration failed: " + reason);
+      events.notice(R.string.bonjour_error, reason);
+      main.removeCallbacks(retry);
+      main.postDelayed(retry, backoff);
+      backoff = Math.min(30000, backoff * 2);
+    }
+    void cancel() {
+      main.removeCallbacks(retry);
+      if (registered)
+        try {
+          nsd.unregisterService(this);
+        } catch (RuntimeException ignored) {
+        }
+    }
+    public void onServiceRegistered(NsdServiceInfo actual) {
+      main.post(() -> {
+        if (!live)
+          return;
+        backoff = 1000;
+        if (airplay && !gotVideo)
+          events.notice(R.string.air_service, actual.getServiceName());
+      });
+    }
+    public void onRegistrationFailed(NsdServiceInfo info, int code) {
+      main.post(() -> failed(code));
+    }
+    public void onServiceUnregistered(NsdServiceInfo info) {}
+    public void onUnregistrationFailed(NsdServiceInfo info, int code) {
+      Log.w("X8Bonjour", "Unregister: " + code);
+    }
+  }
+  private void geometry(int sw, int sh, int x, int y, int w, int h) {
+    synchronized (packets) {
+      if (!live)
+        return;
+      int[] old = incomingShape;
+      if (old[0] == sw && old[1] == sh && old[2] == x && old[3] == y && old[4] == w && old[5] == h)
+        return;
+      if (old[0] != sw || old[1] != sh)
+        mirror.resetHistory();
+      incomingShape = new int[] {sw, sh, x, y, w, h};
+    }
+  }
+  synchronized void setSurface(Surface next) {
+    if (surface == next || !live)
+      return;
+    surface = next;
+    synchronized (packets) {
+      displaying = next != null;
+      restartAtKey = false;
+      if (displaying) {
+        replayMedia();
+      } else {
+        sounds.clear();
+        pictures.clear();
+      }
+    }
+    releaseVideo();
+    releaseAudio();
+    videoRetry = audioRetry = 0;
+    gotVideo = false;
+    lastVideoError = lastAudioError = "";
+    videoRecoveryThrough = Long.MIN_VALUE;
+    LockSupport.unpark(pump);
   }
   private float getVolumeDb() {
     return volume.db();
@@ -147,66 +240,6 @@ final class AirReceiver implements AutoCloseable {
   private void endRemote(long tag) {
     remote.end(tag);
   }
-  private static boolean startsSequence(ByteBuffer b) {
-    for (int i = 0; i + 4 < b.limit(); i++) {
-      int p = -1;
-      if (b.get(i) == 0 && b.get(i + 1) == 0) {
-        if (b.get(i + 2) == 1)
-          p = i + 3;
-        else if (b.get(i + 2) == 0 && b.get(i + 3) == 1)
-          p = i + 4;
-      }
-      if (p >= 0 && ((b.get(p) & 31) == 7 || (b.get(p) & 31) == 5))
-        return true;
-    }
-    return false;
-  }
-  private static final class Unit {
-    byte[] data = new byte[0];
-    int size, type;
-    long pts;
-  }
-  // Keep the jitter buffer compressed. Audio and video have separate budgets so large keyframes
-  // cannot evict sound. The limits cover 5 s plus A/V correction at 720p30 and 44.1 kHz AAC-ELD.
-  private static final class PacketQueue {
-    final ArrayDeque<Unit> ready = new ArrayDeque<>(), spare = new ArrayDeque<>();
-    final int maxPackets, maxBytes;
-    int allocated;
-    PacketQueue(int maxPackets, int maxBytes) {
-      this.maxPackets = maxPackets;
-      this.maxBytes = maxBytes;
-    }
-    boolean fits(int size) {
-      int capacity = spare.isEmpty() ? size : Math.max(spare.element().data.length, size);
-      return ready.size() < maxPackets && allocated + capacity <= maxBytes;
-    }
-    void add(int type, ByteBuffer bytes, long pts) {
-      Unit p = spare.poll();
-      if (p == null)
-        p = new Unit();
-      p.size = bytes.remaining();
-      if (p.data.length < p.size)
-        p.data = new byte[p.size];
-      bytes.get(p.data, 0, p.size);
-      p.pts = pts;
-      p.type = type;
-      allocated += p.data.length;
-      ready.add(p);
-    }
-    void remove() {
-      Unit p = ready.remove();
-      allocated -= p.data.length;
-      if (spare.size() < 12 && p.data.length <= 262144)
-        spare.add(p);
-    }
-    void clear() {
-      ready.clear();
-      spare.clear();
-      allocated = 0;
-    }
-  }
-  private final PacketQueue pictures = new PacketQueue(320, 24 << 20),
-                            sounds = new PacketQueue(1024, 2 << 20);
   private int videoDelay() {
     return bufferMs + Math.max(0, offsetMs);
   }
@@ -214,57 +247,124 @@ final class AirReceiver implements AutoCloseable {
     return bufferMs + Math.max(0, -offsetMs);
   }
 
+  // Called with the packets lock held. If only a newer keyframe survived, start audio there too.
+  private void replayMedia() {
+    long now = System.nanoTime();
+    long videoCutoff = now - videoDelay() * 1_000_000L;
+    long audioCutoff = now - audioDelay() * 1_000_000L;
+    long firstVideo = mirror.replay(videoCutoff);
+    if (firstVideo > videoCutoff)
+      audioCutoff = Math.max(audioCutoff, firstVideo);
+    recentAudio.replayFrom(audioCutoff);
+  }
+
   synchronized void setTiming(int offset, int buffer) {
-    int oldVideo = videoDelay(), oldAudio = audioDelay();
+    int oldAudio = audioDelay(), oldVideo = videoDelay();
     offsetMs = offset;
     bufferMs = buffer;
-    if (videoDelay() < oldVideo)
-      catchingUpVideo = true;
-    if (audioDelay() != oldAudio) {
-      // Discard PCM queued at the previous delay. Fresh AAC packets need no keyframe.
+    if (surface == null)
+      return;
+    if (Math.abs(videoDelay() - oldVideo) >= 150) {
+      // A preset jump can move the desired picture outside the decoder's input horizon.
+      // Rebuild both tracks from the same cached interval, including on a paused mirror.
+      synchronized (packets) {
+        restartAtKey = false;
+        replayMedia();
+      }
+      releaseVideo();
       releaseAudio();
-      long cutoff = System.nanoTime() - audioDelay() * 1_000_000L;
-      while (!sounds.ready.isEmpty() && sounds.ready.element().pts < cutoff) sounds.remove();
+      videoRetry = audioRetry = 0;
+      videoRecoveryThrough = Long.MIN_VALUE;
+    } else if (audioDelay() != oldAudio) {
+      releaseAudio();
+      synchronized (packets) {
+        recentAudio.replayFrom(System.nanoTime() - audioDelay() * 1_000_000L);
+      }
     }
+    LockSupport.unpark(pump);
   }
-  private synchronized void packet(int type, ByteBuffer bytes, long ptsNs) {
-    if (!live || bytes.remaining() == 0)
+  private void packet(int type, ByteBuffer bytes, long ptsNs) {
+    if (!live || !bytes.hasRemaining() || bytes.remaining() > (type == 0 ? 4 << 20 : 2 << 20))
       return;
     if (type != 0 && type != 4 && type != 8) {
       error(R.string.audio_type_error, type);
       return;
     }
-    PacketQueue q = type == 0 ? pictures : sounds;
-    int n = bytes.remaining();
-    if (n > 4 * 1024 * 1024)
-      return;
-    if (!q.fits(n)) {
-      missedInputs += q.ready.size();
-      q.clear();
-      if (type == 0)
-        waitForKey = true;
-    }
-    if (type == 0 && waitForKey) {
-      if (!startsSequence(bytes))
+    // The RTP threads never wait for MediaCodec or AudioTrack I/O.
+    synchronized (packets) {
+      if (!live)
         return;
-      waitForKey = false;
+      EncodedQueue q = type == 0 ? pictures : sounds;
+      Unit p = q.copy(type, bytes, presentationTime(ptsNs));
+      if (type == 0) {
+        p.shape = incomingShape;
+        mirror.remember(p);
+        if (displaying && !restartAtKey && !mirror.enqueueLive(p)) {
+          missedInputs += q.ready.size();
+          q.clear();
+          // Rebuild on the codec thread after its in-flight input has been released.
+          restartAtKey = true;
+        }
+      } else {
+        recentAudio.remember(p);
+        if (displaying) {
+          while (!q.fits(p) && !q.ready.isEmpty()) {
+            q.remove();
+            missedInputs++;
+          }
+          q.add(p);
+        }
+      }
+      q.release(p);
+      if (type != 0)
+        audioPackets++;
+      if (displaying) {
+        lastPacketNs = System.nanoTime();
+        LockSupport.unpark(pump);
+      }
     }
-    q.add(type, bytes, presentationTime(ptsNs));
-    if (type != 0)
-      audioPackets++;
   }
-  private void feed(PacketQueue q, boolean isVideo) {
-    for (int i = 0; i < 8 && !q.ready.isEmpty(); i++) {
-      Unit p = q.ready.element();
-      // AudioTrack supplies backpressure and clocks continuous PCM after the initial pre-roll.
-      // Re-scheduling each AAC packet against NTP can starve the mixer on a clock correction.
-      if (isVideo && p.pts + videoDelay() * 1_000_000L - System.nanoTime() > 45_000_000L)
+  private boolean restartAtKey; // guarded by packets
+  private void feed(EncodedQueue q, boolean isVideo) throws java.io.IOException {
+    for (int i = 0; i < 12; i++) {
+      Unit p;
+      boolean reset = false;
+      synchronized (packets) {
+        if (isVideo && restartAtKey) {
+          mirror.replay(System.nanoTime() - videoDelay() * 1_000_000L);
+          reset = true;
+          restartAtKey = false;
+        }
+        p = q.ready.peek();
+        if (p != null)
+          p.owners++; // The producer can evict p while the codec is running.
+      }
+      if (reset)
+        releaseVideo();
+      if (p == null)
         return;
+      boolean consume = false;
       try {
+        if (isVideo && video != null && decoderShape != null
+            && (decoderShape[0] != p.shape[0] || decoderShape[1] != p.shape[1])) {
+          // A new raster takes effect on its presentation timeline, after buffered old frames play.
+          if (p.pts + videoDelay() * 1_000_000L > System.nanoTime() + 40_000_000L)
+            return;
+          releaseVideo();
+        }
+        if (isVideo && waitForKey && p.sps == null) {
+          consume = true;
+          continue;
+        }
+        if (isVideo && p.pts + videoDelay() * 1_000_000L - System.nanoTime() > 150_000_000L)
+          return;
+        if (isVideo)
+          lastVideoInputPts = p.pts / 1000L * 1000L;
         if (isVideo && video == null) {
-          MediaFormat f =
-              MediaFormat.createVideoFormat("video/avc", Math.min(width, 1920), Math.min(height, 1080));
-          f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 << 20);
+          MediaFormat f = MediaFormat.createVideoFormat("video/avc", p.shape[0], p.shape[1]);
+          f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 << 20);
+          f.setByteBuffer("csd-0", ByteBuffer.wrap(p.sps));
+          f.setByteBuffer("csd-1", ByteBuffer.wrap(p.pps));
           video = MediaCodec.createDecoderByType("video/avc");
           video.configure(f, surface, null, 0);
           video.start();
@@ -288,71 +388,153 @@ final class AirReceiver implements AutoCloseable {
         in.clear();
         in.put(p.data, 0, p.size);
         c.queueInputBuffer(idx, 0, p.size, p.pts / 1000L, 0);
-        q.remove();
-      } catch (RuntimeException | java.io.IOException e) {
+        consume = true;
         if (isVideo) {
-          releaseCodec(video);
-          video = null;
-          waitForKey = true;
-        } else
-          releaseAudio();
-        q.clear();
-        error(R.string.decoder_error, e.toString());
-        return;
+          if (decoderShape != p.shape)
+            shapeChanges.add(new ShapeChange(p.pts / 1000L * 1000L, p.shape));
+          decoderShape = p.shape;
+          waitForKey = false;
+        }
+      } catch (RuntimeException | java.io.IOException e) {
+        consume = true;
+        throw e;
+      } finally {
+        synchronized (packets) {
+          if (consume && q.ready.peek() == p)
+            q.remove();
+          q.release(p);
+        }
       }
     }
   }
-  private void error(int id, Object detail) {
+  private synchronized void error(int id, Object detail) {
+    boolean picture = id == R.string.decoder_error;
     String msg = id + " " + detail;
-    if (!msg.equals(lastError)) {
-      lastError = msg;
-      Log.w("X8Media", msg);
+    if (msg.equals(picture ? lastVideoError : lastAudioError))
+      return;
+    if (picture)
+      lastVideoError = msg;
+    else
+      lastAudioError = msg;
+    Log.w("X8Media", msg);
+    if (surface != null && live)
       events.notice(id, detail);
-    }
   }
   private void drain() {
     Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
     while (live) {
+      long sleepNs = Long.MAX_VALUE;
       synchronized (this) {
-        try {
-          drainReady();
-        } catch (RuntimeException e) {
-          error(R.string.output_error, e.toString());
+        if (live && surface != null) {
+          long now = System.nanoTime();
+          if (now >= videoRetry) {
+            videoRetry = 0;
+            try {
+              feed(pictures, true);
+              drainVideo();
+            } catch (RuntimeException | java.io.IOException e) {
+              recoveries++;
+              releaseVideo();
+              synchronized (packets) {
+                if (videoRecoveryThrough == Long.MIN_VALUE)
+                  mirror.replay(System.nanoTime() - videoDelay() * 1_000_000L);
+                else
+                  mirror.discardUntilKeyframe();
+                videoRecoveryThrough = Math.max(videoRecoveryThrough, lastVideoInputPts);
+              }
+              videoRetry = now + 500_000_000L;
+              error(R.string.decoder_error, e.toString());
+            }
+          }
+          if (now >= audioRetry) {
+            audioRetry = 0;
+            try {
+              feed(sounds, false);
+              drainAudio();
+            } catch (RuntimeException | java.io.IOException e) {
+              recoveries++;
+              releaseAudio();
+              audioRetry = now + 200_000_000L;
+              error(R.string.output_error, e.toString());
+            }
+          }
+          if (video != null || audio != null || videoRetry > 0 || audioRetry > 0) {
+            long quietNs = now - lastPacketNs;
+            sleepNs = quietNs > (Math.max(audioDelay(), videoDelay()) + 500L) * 1_000_000L ? 40_000_000L
+                                                                                           : 4_000_000L;
+          } else {
+            synchronized (packets) {
+              if (!pictures.ready.isEmpty() || !sounds.ready.isEmpty())
+                sleepNs = 4_000_000L;
+            }
+          }
         }
       }
-      try {
-        Thread.sleep(3);
-      } catch (InterruptedException e) {
-        break;
+      if (sleepNs == Long.MAX_VALUE)
+        LockSupport.park(this);
+      else
+        LockSupport.parkNanos(this, sleepNs);
+    }
+  }
+  private void drainVideo() {
+    if (video == null)
+      return;
+    int late = -1;
+    long latePts = 0;
+    try {
+      for (int i = 0; i < 12; i++) {
+        if (pendingVideo < 0) {
+          int n = video.dequeueOutputBuffer(vi, 0);
+          if (n == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)
+            continue;
+          if (n < 0)
+            break;
+          pendingVideo = n;
+          pendingVideoPts = vi.presentationTimeUs * 1000L;
+        }
+        long now = System.nanoTime(), due = pendingVideoPts + videoDelay() * 1_000_000L;
+        if (due > now + 40_000_000L)
+          break;
+        int n = pendingVideo;
+        pendingVideo = -1;
+        if (late >= 0) {
+          video.releaseOutputBuffer(late, false);
+          droppedVideo++;
+          late = -1;
+        }
+        if (due < now - 50_000_000L) {
+          late = n;
+          latePts = pendingVideoPts;
+          continue;
+        }
+        video.releaseOutputBuffer(n, Math.max(now, due));
+        frameRendered(pendingVideoPts);
+      }
+    } finally {
+      // Preserve the last frame of a still/paused screen. Discard only superseded, already late output.
+      if (late >= 0) {
+        video.releaseOutputBuffer(late, true);
+        frameRendered(latePts);
       }
     }
   }
-  private void drainReady() {
-    feed(sounds, false);
-    feed(pictures, true);
-    if (video != null) {
-      for (int i = 0; i < 8; i++) {
-        int n = video.dequeueOutputBuffer(vi, 0);
-        if (n == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-          Log.i("X8Geometry", "output " + video.getOutputFormat());
-          continue;
-        }
-        if (n < 0)
-          break;
-        long due = vi.presentationTimeUs * 1000L + videoDelay() * 1_000_000L;
-        if (catchingUpVideo && due < System.nanoTime() - 50_000_000L) {
-          video.releaseOutputBuffer(n, false);
-          continue;
-        }
-        catchingUpVideo = false;
-        video.releaseOutputBuffer(n, Math.max(System.nanoTime(), due));
-        videoFrames++;
-        if (!gotVideo) {
-          gotVideo = true;
-          events.notice(0);
-        }
-      }
+  private void frameRendered(long pts) {
+    videoFrames++;
+    int[] shape = null;
+    while (!shapeChanges.isEmpty() && shapeChanges.element().pts <= pts) shape = shapeChanges.remove().shape;
+    if (shape != null)
+      events.shape(shape[0], shape[1], shape[2], shape[3], shape[4], shape[5]);
+    // Replayed good frames before a damaged packet do not establish recovery.
+    if (pts > videoRecoveryThrough)
+      videoRecoveryThrough = Long.MIN_VALUE;
+    if (!gotVideo || !lastVideoError.isEmpty()) {
+      gotVideo = true;
+      lastVideoError = "";
+      if (lastAudioError.isEmpty())
+        events.notice(0);
     }
+  }
+  private void drainAudio() {
     if (audio == null)
       return;
     for (int i = 0; i < 12; i++) {
@@ -380,6 +562,11 @@ final class AirReceiver implements AutoCloseable {
       if (pendingOffset < ai.size)
         break;
       audio.releaseOutputBuffer(pendingAudio, false);
+      if (!lastAudioError.isEmpty()) {
+        lastAudioError = "";
+        if (gotVideo && lastVideoError.isEmpty())
+          events.notice(0);
+      }
       pendingAudio = -1;
     }
     if (output != null) {
@@ -395,6 +582,14 @@ final class AirReceiver implements AutoCloseable {
       }
     }
   }
+  private void releaseVideo() {
+    releaseCodec(video);
+    video = null;
+    pendingVideo = -1;
+    decoderShape = null;
+    shapeChanges.clear();
+    waitForKey = true;
+  }
   private void releaseAudio() {
     releaseCodec(audio);
     audio = null;
@@ -406,43 +601,44 @@ final class AirReceiver implements AutoCloseable {
     }
   }
   private synchronized void flushAudio() {
-    sounds.clear();
+    synchronized (packets) {
+      recentAudio.reset();
+    }
     releaseAudio();
   }
   private synchronized void sessionEnded() {
-    pictures.clear();
-    sounds.clear();
-    catchingUpVideo = false;
-    releaseCodec(video);
-    video = null;
+    synchronized (packets) {
+      mirror.reset();
+      recentAudio.reset();
+      incomingShape = DEFAULT_SHAPE;
+      restartAtKey = false;
+      clockShiftNs = Long.MIN_VALUE;
+    }
+    releaseVideo();
     releaseAudio();
-    waitForKey = true;
+    videoRetry = audioRetry = 0;
+    lastVideoError = lastAudioError = "";
+    videoRecoveryThrough = Long.MIN_VALUE;
     gotVideo = false;
-    clockShiftNs = Long.MIN_VALUE;
-    if (live)
+    if (live && surface != null)
       events.notice(R.string.air_wait);
   }
   @Override
   public void close() {
+    if (!live)
+      return;
     live = false;
+    main.removeCallbacksAndMessages(null);
     remote.close();
-    for (NsdManager.RegistrationListener l : publications) try {
-        nsd.unregisterService(l);
-      } catch (RuntimeException ignored) {
-      }
+    for (Publication pub : publications) pub.cancel();
     publications.clear();
-    if (handle != 0) {
-      closeNative(handle);
-      handle = 0;
-    }
-    if (pump != null) {
+    if (pump != null)
       pump.interrupt();
-      try {
-        pump.join(500);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-    }
     sessionEnded();
+    // Upstream joins RTSP/RTP threads and may wait for a network timeout. Never join them on the UI.
+    final long retiring = handle;
+    handle = 0;
+    if (retiring != 0)
+      new Thread(() -> closeNative(retiring), "X8-stop-receiver").start();
   }
 }

@@ -2,12 +2,14 @@
 #include <jni.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "raop.h"
+#include "x8_session.h"
 
 typedef struct {
   jobject owner;
@@ -15,6 +17,7 @@ typedef struct {
   jmethodID volume_db, offer_remote, end_remote;
   raop_t *server;
   dnssd_t *records;
+  atomic_bool media_failed;
 } Receiver;
 static JavaVM *vm;
 static pthread_key_t attached;
@@ -74,7 +77,19 @@ static void reset(void *p, reset_type_t reason) {
     check(e);
   }
 }
-static void conn_reset(void *p, int why) { reset(p, RESET_TYPE_RTP_SHUTDOWN); }
+static void conn_reset(void *p, int why) {
+  Receiver *r = p;
+  atomic_store(&r->media_failed, true);
+}
+bool x8_take_media_failure(void *p) {
+  Receiver *r = p;
+  return atomic_exchange(&r->media_failed, false);
+}
+void x8_media_ended(void *p) {
+  // The HTTP thread has joined this owner's media workers. No old callback can reach its successor.
+  x8_take_media_failure(p);
+  reset(p, RESET_TYPE_RTP_SHUTDOWN);
+}
 static void geom_marker(void *p, float *a, float *b, float *c, float *d) {}
 void x8_geometry(void *p, float sw, float sh, float x, float y, float w, float h) {
   if (!(sw > 0 && sh > 0 && w > 0 && h > 0 && sw <= 8192 && sh <= 8192 && w <= 8192 && h <= 8192 && x >= 0 &&
@@ -141,6 +156,7 @@ JNIEXPORT jlong JNICALL Java_net_x8max_player_AirReceiver_open(JNIEnv *e, jobjec
                                                                jstring path) {
   Receiver *r = calloc(1, sizeof *r);
   if (!r) return 0;
+  atomic_init(&r->media_failed, false);
   jclass cls = (*e)->GetObjectClass(e, self);
   r->owner = (*e)->NewGlobalRef(e, self);
   r->frame = (*e)->GetMethodID(e, cls, "packet", "(ILjava/nio/ByteBuffer;J)V");

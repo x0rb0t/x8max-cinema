@@ -41,6 +41,8 @@ Download the APK for your projector’s Android ABI from [GitHub Releases](https
 2. **To mirror a Mac**, select **AirPlay** on the projector, then choose **X8Max Cinema** in the Mac’s Screen Mirroring menu. Select the same receiver as the Mac’s sound output to play sound through the projector or its paired Bluetooth speaker.
 3. **To play a file directly**, scan the QR code on the projector with your phone or open the full address shown on screen. Upload a movie, then select **Film** on the projector or the web remote. Once uploaded, the projector plays it independently of the sender.
 
+The AirPlay receiver starts on the main menu. You can connect the Mac immediately, switch to **Film** or **Settings**, and go back to **AirPlay** on the same connection. While another mode is open, the app keeps recent compressed media and releases the AirPlay decoders and audio output. Select **AirPlay** again to show and hear the mirror. Exiting the app closes the receiver.
+
 The link contains the pairing code. Anyone who has it and can reach the projector can control playback and replace or delete the movie. Use it on a trusted LAN. The code survives app restarts and updates. If the projector’s IP address changes, scan the QR code again.
 
 ### AirPlay controls
@@ -53,7 +55,7 @@ The link contains the pairing code. Anyone who has it and can reach the projecto
 | Down | Cycle through Responsive (60 ms), Balanced (500 ms) and Smooth (3 s). |
 | Back | Return to the main menu. |
 
-Use **Settings** or the web remote to select a buffer from 0 to 5 seconds. A longer buffer absorbs uneven delivery and delays the visible response to actions on the Mac. The full-screen crop was calibrated on an X8Max. Fit, Fill and manual zoom are also available. If voices from a Bluetooth speaker arrive after lip movements, increase **Video delay** in 25 ms steps. The saved adjustment applies to both mirroring and local movies.
+Use **Settings** or the web remote to select a buffer from 0 to 5 seconds. The buffer gives late packets more time to arrive and delays the visible response to actions on the Mac. The receiver follows the Android playback clock, catches up after late audio bursts, and skips superseded video frames when the decoder falls behind. The full-screen crop was calibrated on an X8Max. Fit, Fill and manual zoom are also available. If voices from a Bluetooth speaker arrive after lip movements, increase **Video delay** in 25 ms steps. The saved adjustment applies to both mirroring and local movies.
 
 ### Files, audio and subtitles
 
@@ -63,7 +65,7 @@ In Film mode you can seek and select embedded audio or subtitle tracks. The web 
 
 ## Build from source
 
-The app targets Android projectors running Android 9 (API 28) or later with a 32-bit ARM or ARM64 userspace. Use a macOS or Linux build host with JDK 17, Bash, Make, Perl, curl, tar and shasum. Install these Android SDK packages using Android Studio or the SDK command-line tools:
+The app targets Android projectors running Android 9 (API 28) or later with a 32-bit ARM or ARM64 userspace. Use a macOS or Linux build host with JDK 17, Bash, Make, patch, Perl, curl, tar and shasum. Install these Android SDK packages using Android Studio or the SDK command-line tools:
 
 ```sh
 sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" \
@@ -93,7 +95,7 @@ The projector follows the Android language, and the web remote follows the brows
 | [Build tools](tools/native.sh) | Pinned upstream revisions, archive checksums and cross-compilation steps for both ABIs |
 | [Audio timing check](tests/AudioPauseProbe.java) | On-device regression test for short and long pauses at 60 ms, 3 s and 5 s buffer settings |
 
-With Android SDK Platform 35 installed and a device connected, run `bash tools/check-audio-pause.sh` for the audio timing check. Set `ANDROID_SERIAL` if multiple devices are connected.
+With Android SDK Platform 35 installed and a device connected, run `bash tools/check-audio-pause.sh` for the audio timing check. Set `ANDROID_SERIAL` if multiple devices are connected. On an ARM Android emulator, run `ANDROID_SERIAL=emulator-5554 bash tools/check-air-media.sh` (use its actual serial) to check H.264 rendering, AAC output, mode changes and decoder recovery. The probe installs under a separate application ID.
 
 ## License and credits
 

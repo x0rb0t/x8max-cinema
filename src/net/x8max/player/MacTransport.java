@@ -43,56 +43,79 @@ final class MacTransport {
         return;
       }
       String wanted = id.replaceFirst("^0+(?!$)", "");
-      discovery = new NsdManager.DiscoveryListener() {
-        String match;
-        boolean matches(String name) {
-          String prefix = "iTunes_Ctrl_";
-          return name.regionMatches(true, 0, prefix, 0, prefix.length())
-              && wanted.equalsIgnoreCase(name.substring(prefix.length()).replaceFirst("^0+(?!$)", ""));
-        }
-        public void onDiscoveryStarted(String type) {}
-        public void onDiscoveryStopped(String type) {}
-        public void onStartDiscoveryFailed(String type, int error) {
-          main.post(() -> {
-            if (epoch == generation)
-              clear();
-          });
-        }
-        public void onStopDiscoveryFailed(String type, int error) {}
-        public void onServiceFound(NsdServiceInfo info) {
-          main.post(() -> {
-            if (epoch != generation || !matches(info.getServiceName()))
-              return;
-            match = info.getServiceName();
-            resolve(info, peer, epoch, ++advertisement, 0);
-          });
-        }
-        public void onServiceLost(NsdServiceInfo info) {
-          main.post(() -> {
-            if (epoch == generation && info.getServiceName().equalsIgnoreCase(match)) {
-              match = null;
-              advertisement++;
-              endpoint = null;
-              events.transportChanged();
-            }
-          });
-        }
-      };
-      try {
-        nsd.discoverServices("_dacp._tcp.", NsdManager.PROTOCOL_DNS_SD, discovery);
-      } catch (RuntimeException e) {
-        clear();
-      }
+      discover(peer, wanted, epoch, 0);
     });
   }
+
+  private static long retryDelay(int attempt) {
+    return Math.min(30000L, 750L << Math.min(attempt, 6));
+  }
+
+  private void discover(InetAddress peer, String wanted, int epoch, int attempt) {
+    if (epoch != generation)
+      return;
+    NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
+      String match;
+      boolean matches(String name) {
+        String prefix = "iTunes_Ctrl_";
+        return name.regionMatches(true, 0, prefix, 0, prefix.length())
+            && wanted.equalsIgnoreCase(name.substring(prefix.length()).replaceFirst("^0+(?!$)", ""));
+      }
+      public void onDiscoveryStarted(String type) {}
+      public void onDiscoveryStopped(String type) {
+        main.post(() -> retryDiscovery(this, peer, wanted, epoch, attempt));
+      }
+      public void onStartDiscoveryFailed(String type, int error) {
+        main.post(() -> retryDiscovery(this, peer, wanted, epoch, attempt));
+      }
+      public void onStopDiscoveryFailed(String type, int error) {}
+      public void onServiceFound(NsdServiceInfo info) {
+        main.post(() -> {
+          if (discovery != this || !matches(info.getServiceName()))
+            return;
+          match = info.getServiceName();
+          resolve(info, peer, epoch, ++advertisement, 0);
+        });
+      }
+      public void onServiceLost(NsdServiceInfo info) {
+        main.post(() -> {
+          if (discovery == this && info.getServiceName().equalsIgnoreCase(match)) {
+            match = null;
+            forgetAdvertisement();
+          }
+        });
+      }
+    };
+    discovery = listener;
+    try {
+      nsd.discoverServices("_dacp._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
+    } catch (RuntimeException e) {
+      retryDiscovery(listener, peer, wanted, epoch, attempt);
+    }
+  }
+
+  private void retryDiscovery(NsdManager.DiscoveryListener listener, InetAddress peer, String wanted,
+      int epoch, int attempt) {
+    if (listener != discovery || epoch != generation)
+      return;
+    stopDiscovery();
+    forgetAdvertisement();
+    main.postDelayed(() -> discover(peer, wanted, epoch, attempt + 1), retryDelay(attempt));
+  }
+
+  private void forgetAdvertisement() {
+    advertisement++;
+    endpoint = null;
+    events.transportChanged();
+  }
+
   private void resolve(NsdServiceInfo info, InetAddress peer, int epoch, int ad, int attempt) {
     if (epoch != generation || ad != advertisement)
       return;
     try {
       nsd.resolveService(info, new NsdManager.ResolveListener() {
         public void onResolveFailed(NsdServiceInfo service, int code) {
-          if (attempt < 2)
-            main.postDelayed(() -> resolve(info, peer, epoch, ad, attempt + 1), 750);
+          main.postDelayed(() -> resolve(info, peer, epoch, ad, attempt + 1), retryDelay(attempt));
         }
         public void onServiceResolved(NsdServiceInfo resolved) {
           main.post(() -> {
@@ -108,7 +131,8 @@ final class MacTransport {
           });
         }
       });
-    } catch (RuntimeException ignored) {
+    } catch (RuntimeException e) {
+      main.postDelayed(() -> resolve(info, peer, epoch, ad, attempt + 1), retryDelay(attempt));
     }
   }
   boolean available() {
@@ -159,6 +183,7 @@ final class MacTransport {
   }
   void close() {
     closed = true;
+    main.removeCallbacksAndMessages(null);
     clear();
   }
   private void clear() {
@@ -168,6 +193,10 @@ final class MacTransport {
     token = null;
     busy = false;
     result = 0;
+    stopDiscovery();
+    events.transportChanged();
+  }
+  private void stopDiscovery() {
     if (discovery != null) {
       try {
         nsd.stopServiceDiscovery(discovery);
@@ -175,6 +204,5 @@ final class MacTransport {
       }
       discovery = null;
     }
-    events.transportChanged();
   }
 }
