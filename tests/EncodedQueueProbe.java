@@ -120,7 +120,18 @@ public final class EncodedQueueProbe {
     check(mirror.queue.ready.isEmpty(), "A new sender inherited the previous parameter sets");
     check(mirror.replay(pts(3)) == Long.MIN_VALUE, "Unconfigured IDR entered the new session history");
   }
+  private static void shortenLiveDelay() {
+    MirrorFrames mirror = new MirrorFrames();
+    EncodedQueue.Unit first = video(mirror, 0, true, 0, true);
+    for (int i = 1; i < 80; i++) video(mirror, i, i % 30 == 0, 0, true);
+    mirror.skipToKey(pts(58), new byte[]{9}, first.pps);
+    check(mirror.queue.ready.element() == first, "Skipped across a codec configuration change");
+    mirror.skipToKey(pts(58), first.sps, first.pps);
+    check(mirror.queue.ready.element().pts == pts(30), "Shorter delay skipped past its target picture");
+    check(mirror.replay(pts(10)) == pts(0), "Shortening delay discarded the detached-mode history");
+  }
   public static void main(String[] args) {
+    shortenLiveDelay();
     replayAcrossKeys();
     evictEntireGops();
     longGop(240, 0);

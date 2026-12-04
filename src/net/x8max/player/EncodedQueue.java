@@ -144,6 +144,18 @@ final class MirrorFrames {
     queue.add(p);
     return true;
   }
+  /** Skip only whole chains of overdue pictures that the current decoder no longer needs. */
+  void skipToKey(long cutoffNs, byte[] decoderSps, byte[] decoderPps) {
+    EncodedQueue.Unit key = null;
+    for (EncodedQueue.Unit frame : queue.ready) {
+      if (frame.pts <= cutoffNs && frame.sps != null && Arrays.equals(frame.sps, decoderSps)
+          && Arrays.equals(frame.pps, decoderPps))
+        key = frame;
+    }
+    if (key != null) {
+      while (queue.ready.element() != key) queue.remove();
+    }
+  }
   /** Rebuild from the nearest preceding IDR, or the oldest available IDR when the cutoff predates history. */
   long replay(long cutoffNs) {
     queue.clear();

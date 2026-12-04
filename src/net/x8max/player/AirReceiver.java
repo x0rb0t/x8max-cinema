@@ -75,7 +75,18 @@ final class AirReceiver implements AutoCloseable {
   private boolean waitForKey = true;
   private String lastVideoError = "", lastAudioError = "";
   private long lastVideoInputPts, videoRecoveryThrough = Long.MIN_VALUE;
-  private int offsetMs, bufferMs;
+  private static final class Timing {
+    final int videoMs, audioMs;
+    Timing(int offset, int buffer) {
+      videoMs = buffer + Math.max(0, offset);
+      audioMs = buffer + Math.max(0, -offset);
+    }
+  }
+  private volatile Timing requestedTiming;
+  private Timing timing;
+  private static final byte[] AAC_ELD = {(byte) 0xf8, (byte) 0xe8, 0x50, 0}, AAC_LC = {0x12, 0x10};
+  private boolean resendAudioConfig;
+  private byte[] decoderSps, decoderPps;
 
   volatile int underruns;
   volatile long audioPackets, videoFrames, missedInputs;
@@ -93,8 +104,7 @@ final class AirReceiver implements AutoCloseable {
   AirReceiver(Context c, Events events, int offset, int buffer, PlaybackVolume volume) {
     this.events = events;
 
-    offsetMs = offset;
-    bufferMs = buffer;
+    timing = requestedTiming = new Timing(offset, buffer);
     nsd = (NsdManager) c.getSystemService(Context.NSD_SERVICE);
     prefs = c.getSharedPreferences("receiver", 0);
     this.volume = volume;
@@ -209,6 +219,7 @@ final class AirReceiver implements AutoCloseable {
     if (surface == next || !live)
       return;
     surface = next;
+    timing = requestedTiming;
     synchronized (packets) {
       displaying = next != null;
       restartAtKey = false;
@@ -241,10 +252,10 @@ final class AirReceiver implements AutoCloseable {
     remote.end(tag);
   }
   private int videoDelay() {
-    return bufferMs + Math.max(0, offsetMs);
+    return timing.videoMs;
   }
   private int audioDelay() {
-    return bufferMs + Math.max(0, -offsetMs);
+    return timing.audioMs;
   }
 
   // Called with the packets lock held. If only a newer keyframe survived, start audio there too.
@@ -258,30 +269,36 @@ final class AirReceiver implements AutoCloseable {
     recentAudio.replayFrom(audioCutoff);
   }
 
-  synchronized void setTiming(int offset, int buffer) {
-    int oldAudio = audioDelay(), oldVideo = videoDelay();
-    offsetMs = offset;
-    bufferMs = buffer;
-    if (surface == null)
-      return;
-    if (Math.abs(videoDelay() - oldVideo) >= 150) {
-      // A preset jump can move the desired picture outside the decoder's input horizon.
-      // Rebuild both tracks from the same cached interval, including on a paused mirror.
+  void setTiming(int offset, int buffer) {
+    requestedTiming = new Timing(offset, buffer);
+    LockSupport.unpark(pump);
+  }
+
+  private void applyTiming(Timing next) {
+    int previous = timing.audioMs;
+    if (next.videoMs < timing.videoMs && decoderSps != null) {
       synchronized (packets) {
-        restartAtKey = false;
-        replayMedia();
-      }
-      releaseVideo();
-      releaseAudio();
-      videoRetry = audioRetry = 0;
-      videoRecoveryThrough = Long.MIN_VALUE;
-    } else if (audioDelay() != oldAudio) {
-      releaseAudio();
-      synchronized (packets) {
-        recentAudio.replayFrom(System.nanoTime() - audioDelay() * 1_000_000L);
+        mirror.skipToKey(System.nanoTime() - next.videoMs * 1_000_000L, decoderSps, decoderPps);
       }
     }
-    LockSupport.unpark(pump);
+    timing = next;
+    if (previous == next.audioMs)
+      return;
+    if (next.audioMs < previous) {
+      // A shorter delay moves the audio read position forward. Flush queued AAC/PCM on the
+      // output thread and feed the same decoder from the new position. No Surface is touched.
+      if (audio != null) {
+        audio.flush();
+        resendAudioConfig = output == null;
+        pendingAudio = -1;
+        pendingOffset = 0;
+      }
+      synchronized (packets) {
+        recentAudio.replayFrom(System.nanoTime() - next.audioMs * 1_000_000L);
+      }
+    }
+    if (output != null)
+      output.setDelay(next.audioMs);
   }
   private void packet(int type, ByteBuffer bytes, long ptsNs) {
     if (!live || !bytes.hasRemaining() || bytes.remaining() > (type == 0 ? 4 << 20 : 2 << 20))
@@ -372,9 +389,7 @@ final class AirReceiver implements AutoCloseable {
           releaseAudio();
           MediaFormat f = MediaFormat.createAudioFormat("audio/mp4a-latm", 44100, 2);
           f.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
-          f.setByteBuffer("csd-0",
-              ByteBuffer.wrap(
-                  p.type == 8 ? new byte[] {(byte) 0xf8, (byte) 0xe8, 0x50, 0} : new byte[] {0x12, 0x10}));
+          f.setByteBuffer("csd-0", ByteBuffer.wrap(p.type == 8 ? AAC_ELD : AAC_LC));
           audio = MediaCodec.createDecoderByType("audio/mp4a-latm");
           audio.configure(f, null, null, 0);
           audio.start();
@@ -386,6 +401,14 @@ final class AirReceiver implements AutoCloseable {
           return;
         ByteBuffer in = c.getInputBuffer(idx);
         in.clear();
+        // An early flush can precede the first output-format event and discard the initial CSD.
+        if (!isVideo && resendAudioConfig) {
+          byte[] config = audioType == 8 ? AAC_ELD : AAC_LC;
+          in.put(config);
+          c.queueInputBuffer(idx, 0, config.length, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
+          resendAudioConfig = false;
+          continue;
+        }
         in.put(p.data, 0, p.size);
         c.queueInputBuffer(idx, 0, p.size, p.pts / 1000L, 0);
         consume = true;
@@ -393,6 +416,10 @@ final class AirReceiver implements AutoCloseable {
           if (decoderShape != p.shape)
             shapeChanges.add(new ShapeChange(p.pts / 1000L * 1000L, p.shape));
           decoderShape = p.shape;
+          if (p.sps != null) {
+            decoderSps = p.sps;
+            decoderPps = p.pps;
+          }
           waitForKey = false;
         }
       } catch (RuntimeException | java.io.IOException e) {
@@ -427,6 +454,16 @@ final class AirReceiver implements AutoCloseable {
       synchronized (this) {
         if (live && surface != null) {
           long now = System.nanoTime();
+          Timing next = requestedTiming;
+          if (next != timing) {
+            try {
+              applyTiming(next);
+            } catch (RuntimeException e) {
+              recoveries++;
+              releaseAudio();
+              error(R.string.output_error, e.toString());
+            }
+          }
           if (now >= videoRetry) {
             videoRetry = 0;
             try {
@@ -541,12 +578,15 @@ final class AirReceiver implements AutoCloseable {
       if (pendingAudio < 0) {
         int n = audio.dequeueOutputBuffer(ai, 0);
         if (n == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || (n >= 0 && output == null)) {
-          if (output != null) {
-            volume.attach(null);
-            output.close();
+          MediaFormat format = audio.getOutputFormat();
+          if (output == null || !output.matches(format)) {
+            if (output != null) {
+              volume.attach(null);
+              output.close();
+            }
+            output = new PcmOutput(format, audioDelay());
+            volume.attach(output::setGain);
           }
-          output = new PcmOutput(audio.getOutputFormat(), audioDelay());
-          volume.attach(output::setGain);
         }
         if (n == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)
           continue;
@@ -587,12 +627,14 @@ final class AirReceiver implements AutoCloseable {
     video = null;
     pendingVideo = -1;
     decoderShape = null;
+    decoderSps = decoderPps = null;
     shapeChanges.clear();
     waitForKey = true;
   }
   private void releaseAudio() {
     releaseCodec(audio);
     audio = null;
+    resendAudioConfig = false;
     pendingAudio = -1;
     if (output != null) {
       volume.attach(null);

@@ -34,7 +34,7 @@ public final class Cinema extends Activity implements WebRemote.Actions {
   private SeekBar volumeSlider;
   private TextView volumeLabel;
   private PlaybackVolume airVolume, filmVolume;
-  private int consumedSelectKey = KeyEvent.KEYCODE_UNKNOWN;
+  private int consumedRemoteKey = KeyEvent.KEYCODE_UNKNOWN;
   private TextView status, captions, address, feedback;
   private int feedbackVersion;
   private final Runnable fadeFeedback = () -> {
@@ -511,15 +511,20 @@ public final class Cinema extends Activity implements WebRemote.Actions {
     int key = e.getKeyCode();
     boolean select = key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER
         || key == KeyEvent.KEYCODE_NUMPAD_ENTER;
-    if (select && key == consumedSelectKey) {
+    if (key == consumedRemoteKey && key != KeyEvent.KEYCODE_UNKNOWN) {
       if (e.getAction() == KeyEvent.ACTION_UP)
-        consumedSelectKey = KeyEvent.KEYCODE_UNKNOWN;
+        consumedRemoteKey = KeyEvent.KEYCODE_UNKNOWN;
       return true;
     }
-    if (select && e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0 && controls != null
-        && controls.getVisibility() != View.VISIBLE) {
-      consumedSelectKey = key;
-      transportFromRemote();
+    boolean preset = mode.equals("air")
+        && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN);
+    if ((select || preset) && e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0
+        && controls != null && controls.getVisibility() != View.VISIBLE) {
+      // Handle shortcuts before focus navigation consumes the first D-pad event.
+      consumedRemoteKey = key;
+      if (select) transportFromRemote();
+      else if (key == KeyEvent.KEYCODE_DPAD_UP) setProfile(!fullscreenProfile);
+      else cycleBuffer();
       return true;
     }
     return super.dispatchKeyEvent(e);
@@ -539,16 +544,6 @@ public final class Cinema extends Activity implements WebRemote.Actions {
   }
   @Override
   public boolean onKeyDown(int key, KeyEvent e) {
-    if (mode.equals("air") && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN)
-        && controls != null && controls.getVisibility() != View.VISIBLE) {
-      if (e.getRepeatCount() == 0) {
-        if (key == KeyEvent.KEYCODE_DPAD_UP)
-          setProfile(!fullscreenProfile);
-        else
-          cycleBuffer();
-      }
-      return true;
-    }
     if ((mode.equals("air") || mode.equals("film")) && controls != null
         && controls.getVisibility() != View.VISIBLE
         && (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER

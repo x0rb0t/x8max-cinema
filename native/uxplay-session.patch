@@ -29,7 +29,13 @@
 +    httpd->connections[i].prefix_len = 0;
      httpd->connections[i].socket_fd = fd;
      httpd->connections[i].connected = 1;
-@@ -406,5 +420,7 @@
+@@ -296,4 +310,5 @@
+         /* FIXME: Error happened */
+         int sock_err = SOCKET_GET_ERROR();
++        if (sock_err == EINTR) return 0;
+         logger_log(httpd->logger, LOGGER_ERR, "httpd: error in accept: %d %s",
+                    sock_err, SOCKET_ERROR_STRING(sock_err));
+@@ -406,5 +421,7 @@
                  continue;
              }
 -            if (httpd->connections[i].pending_remove) {
@@ -38,7 +44,13 @@
 +                 x8_connection_failed(httpd->connections[i].user_data))) {
                  httpd_remove_connection(httpd, &httpd->connections[i], 0);
                  continue;
-@@ -459,4 +475,23 @@
+@@ -423,4 +440,5 @@
+         } else if (nfds_set == -1) {
+             int sock_err = SOCKET_GET_ERROR();
++            if (sock_err == EINTR) continue;
+             logger_log(httpd->logger, LOGGER_ERR,
+                        "httpd error in select: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+@@ -459,4 +477,23 @@
                  continue;
              }
 +
@@ -62,7 +74,7 @@
 +            connection->prefix_len = 0;
 
              /* If not in the middle of request, allocate one */
-@@ -496,48 +531,6 @@
+@@ -496,48 +533,6 @@
              /* reverse-http responses from the client must not be sent to the llhttp parser:
               * such messages start with "HTTP/1.1" (or sometimes with "EVENT/1.0")  */
 -            if (new_request) {
@@ -113,14 +125,20 @@
 +                http_request_set_reverse(connection->request);
              }
              if (http_request_is_reverse(connection->request)) {
-@@ -604,5 +597,5 @@
+@@ -598,4 +593,5 @@
+                         ret = send(connection->socket_fd, data+written, datalen-written, 0);
+                         if (ret == -1) {
++                            if (errno == EINTR) continue;
+                             logger_log(httpd->logger, LOGGER_ERR, "httpd error in sending data");
+                             break;
+@@ -604,5 +600,5 @@
                      }
 
 -                    if (http_response_get_disconnect(response)) {
 +                    if (written != datalen || http_response_get_disconnect(response)) {
                          logger_log(httpd->logger, LOGGER_INFO, "Disconnecting on software request");
                          httpd_remove_connection(httpd, connection, 0);
-@@ -723,5 +716,5 @@
+@@ -723,5 +719,5 @@
 
      MUTEX_LOCK(httpd->run_mutex);
 -    if (!httpd->running || httpd->joined) {
@@ -235,35 +253,60 @@
 +#include "x8_session.h"
 
  #include <stdlib.h>
-@@ -311,5 +312,5 @@
+@@ -237,4 +238,5 @@
+         } else if (ret == -1) {
+             int sock_err = SOCKET_GET_ERROR();
++            if (sock_err == EINTR) continue;
+             logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                        "raop_rtp_mirror error in select %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+@@ -252,4 +254,5 @@
+             if (stream_fd == -1) {
+                 int sock_err = SOCKET_GET_ERROR();
++                if (sock_err == EINTR) continue;
+                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                            "raop_rtp_mirror error in accept %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+@@ -311,10 +314,10 @@
                  logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                             "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
 -                FD_CLR(stream_fd, &rfds);
 +                CLOSESOCKET(stream_fd);
                  stream_fd = -1;
                  continue;
-@@ -612,5 +613,5 @@
+             } else if (payload == NULL && ret == -1) {
+                 int sock_err = SOCKET_GET_ERROR();
+-                if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
++                if (sock_err == EINTR || sock_err == EAGAIN || sock_err == EWOULDBLOCK) continue;
+                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                            "raop_rtp_mirror error  in header recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+@@ -385,5 +388,5 @@
+             } else if (ret == -1) {
+                 int sock_err = SOCKET_GET_ERROR();
+-                if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
++                if (sock_err == EINTR || sock_err == EAGAIN || sock_err == EWOULDBLOCK) continue;
+                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror error in recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                 if (errno == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
+@@ -612,5 +615,5 @@
                  logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror: unidentified extra header data  %f, %f", unknown_w, unknown_h);
                  if (raop_rtp_mirror->callbacks.video_report_size) {
 -                    raop_rtp_mirror->callbacks.video_report_size(raop_rtp_mirror->callbacks.cls, &width_source, &height_source, &width, &height);
 +                    x8_geometry(raop_rtp_mirror->callbacks.cls, width_source, height_source, unknown_w, unknown_h, width, height);
                  }
                  logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror width_source = %f height_source = %f width = %f height = %f",
-@@ -836,4 +837,6 @@
+@@ -836,4 +839,6 @@
          }
      }
 +    free(payload);
 +    free(sps_pps);
      /* Close the stream file descriptor */
      if (stream_fd != -1) {
-@@ -843,4 +846,6 @@
+@@ -843,4 +848,6 @@
      // Ensure running reflects the actual state
      MUTEX_LOCK(raop_rtp_mirror->run_mutex);
 +    /* An explicit stop sets running to zero before joining this worker. */
 +    if (raop_rtp_mirror->running) conn_reset = true;
      raop_rtp_mirror->running = false;
      MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
-@@ -852,10 +857,4 @@
+@@ -852,10 +859,4 @@
      if (conn_reset&& raop_rtp_mirror->callbacks.conn_reset) {
          raop_rtp_mirror->callbacks.conn_reset(raop_rtp_mirror->callbacks.cls, 1);
 -    }
@@ -274,7 +317,7 @@
 -        raop_rtp_mirror->callbacks.video_reset(raop_rtp_mirror->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
      }
 
-@@ -940,5 +939,5 @@
+@@ -940,5 +941,5 @@
       * joined (should never be while still running) */
      MUTEX_LOCK(raop_rtp_mirror->run_mutex);
 -    if (!raop_rtp_mirror->running || raop_rtp_mirror->joined) {
@@ -283,7 +326,13 @@
          return;
 --- raop_rtp.c
 +++ raop_rtp.c
-@@ -807,5 +807,5 @@
+@@ -442,4 +442,5 @@
+         } else if (ret == -1) {
+             int sock_err = SOCKET_GET_ERROR();
++            if (sock_err == EINTR) continue;
+             logger_log(raop_rtp->logger, LOGGER_ERR,
+                        "raop_rtp error in select %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+@@ -807,5 +808,5 @@
       * joined (should never be while still running) */
      MUTEX_LOCK(raop_rtp->run_mutex);
 -    if (!raop_rtp->running || raop_rtp->joined) {

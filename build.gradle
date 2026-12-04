@@ -8,8 +8,8 @@ android {
         applicationId 'net.x8max.player'
         minSdk 28
         targetSdk 34
-        versionCode 6
-        versionName '0.6'
+        versionCode 7
+        versionName '0.6.1'
         resourceConfigurations += ['en', 'ru', 'es']
     }
     signingConfigs.debug { enableV1Signing true; enableV2Signing true; enableV3Signing true }

@@ -55,7 +55,7 @@ The link contains the pairing code. Anyone who has it and can reach the projecto
 | Down | Cycle through Responsive (60 ms), Balanced (500 ms) and Smooth (3 s). |
 | Back | Return to the main menu. |
 
-Use **Settings** or the web remote to select a buffer from 0 to 5 seconds. The buffer gives late packets more time to arrive and delays the visible response to actions on the Mac. The receiver follows the Android playback clock, catches up after late audio bursts, and skips superseded video frames when the decoder falls behind. The full-screen crop was calibrated on an X8Max. Fit, Fill and manual zoom are also available. If voices from a Bluetooth speaker arrive after lip movements, increase **Video delay** in 25 ms steps. The saved adjustment applies to both mirroring and local movies.
+Use **Settings** or the web remote to select a buffer from 0 to 5 seconds. When you increase the delay, the last picture stays on screen while the extra buffer fills. You can change presets on the same connection. The buffer gives late packets more time to arrive and delays the visible response to actions on the Mac. The receiver follows the Android playback clock, catches up after late audio bursts, and skips superseded video frames when the decoder falls behind. The full-screen crop was calibrated on an X8Max. Fit, Fill and manual zoom are also available. If voices from a Bluetooth speaker arrive after lip movements, increase **Video delay** in 25 ms steps. The saved adjustment applies to both mirroring and local movies.
 
 ### Files, audio and subtitles
 

@@ -8,7 +8,9 @@ final class PcmOutput implements AutoCloseable {
   private final AudioTrack track;
   private final AudioTimestamp timestamp = new AudioTimestamp();
   private final PcmClock clock;
-  private final int rate, frameSize, delayMs, startFrames;
+  private final int rate, frameSize, startFrames, channels, encoding;
+  private int delayMs;
+  private long holdUntilNs;
   private int playbackRate, route = -1, lastUnderruns;
   private long nextClockPoll;
   private boolean hardwareTimestamp, rateRejected;
@@ -22,15 +24,13 @@ final class PcmOutput implements AutoCloseable {
     rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
     playbackRate = rate;
     clock = new PcmClock(rate);
-    int count = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-    if (count != 1 && count != 2)
-      throw new IllegalArgumentException("PCM channel count: " + count);
-    int encoding = format.containsKey(MediaFormat.KEY_PCM_ENCODING)
-        ? format.getInteger(MediaFormat.KEY_PCM_ENCODING)
-        : AudioFormat.ENCODING_PCM_16BIT;
-    int mask = count == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
+    channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+    if (channels != 1 && channels != 2)
+      throw new IllegalArgumentException("PCM channel count: " + channels);
+    encoding = pcmEncoding(format);
+    int mask = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
     int bytes = encoding == AudioFormat.ENCODING_PCM_FLOAT ? 4 : 2;
-    frameSize = count * bytes;
+    frameSize = channels * bytes;
     silence = ByteBuffer.allocateDirect(rate / 20 * frameSize);
     // Older Android starts a streaming track only after filling its hardware-dependent threshold.
     // On those versions its capacity also limits the initial delay.
@@ -53,6 +53,37 @@ final class PcmOutput implements AutoCloseable {
     // Keep a small platform start threshold. The software pre-roll below sets the actual target.
     startFrames =
         configurableStart ? track.setStartThresholdInFrames(rate / 25) : track.getBufferSizeInFrames();
+  }
+  private static int pcmEncoding(MediaFormat format) {
+    return format.containsKey(MediaFormat.KEY_PCM_ENCODING) ? format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                                            : AudioFormat.ENCODING_PCM_16BIT;
+  }
+  boolean matches(MediaFormat format) {
+    return format.getInteger(MediaFormat.KEY_SAMPLE_RATE) == rate
+        && format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == channels && pcmEncoding(format) == encoding;
+  }
+  void setDelay(int nextMs) {
+    if (nextMs == delayMs)
+      return;
+    long now = System.nanoTime();
+    int delta = nextMs - delayMs;
+    delayMs = nextMs;
+    clock.reset();
+    nextClockPoll = 0;
+    if (delta > 0) {
+      checkDrained(now);
+      if (started && !drained) {
+        if (holdUntilNs == 0)
+          track.pause();
+        holdUntilNs = Math.max(now, holdUntilNs) + delta * 1_000_000L;
+      }
+    } else {
+      if (started && holdUntilNs == 0)
+        track.pause();
+      track.flush();
+      holdUntilNs = written = firstFrame = firstPts = lastWriteNs = 0;
+      started = drained = fillingGap = recoveringLate = false;
+    }
   }
   void setGain(float gain) {
     int status = track.setVolume(gain);
@@ -78,7 +109,8 @@ final class PcmOutput implements AutoCloseable {
   // Once the last sample has really left the queue, the track's sample clock stops advancing.
   // The next burst must start on the shared AirPlay clock again, even if Android auto-restarts the track.
   private void checkDrained(long now) {
-    if (started && !drained && now - lastWriteNs >= TOLERANCE_US * 1000 && queuedFrames() == 0) {
+    if (started && !drained && holdUntilNs == 0 && now - lastWriteNs >= TOLERANCE_US * 1000
+        && queuedFrames() == 0) {
       drained = true;
       clock.reset();
       nextClockPoll = 0;
@@ -154,6 +186,12 @@ final class PcmOutput implements AutoCloseable {
   }
   void pump() {
     long now = System.nanoTime();
+    if (holdUntilNs != 0) {
+      if (now < holdUntilNs)
+        return;
+      track.play();
+      holdUntilNs = 0;
+    }
     checkDrained(now);
     if (started) {
       if (!drained && now >= nextClockPoll)

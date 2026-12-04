@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.TextureView;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -184,9 +185,20 @@ public final class AirMediaProbe extends Instrumentation {
     LiveStream stream = new LiveStream();
     stream.until("both tracks at the starting preset", 1300,
         () -> playedPcm() > 16000 && rendered(true, 160, 96));
-    cinema.command("buffer", "3000", cinema.getResources());
+    Object videoBefore, audioBefore, outputBefore;
+    Field audioField = field(AirReceiver.class, "audio");
+    synchronized (receiver) {
+      videoBefore = videoField.get(receiver);
+      audioBefore = audioField.get(receiver);
+      outputBefore = outputField.get(receiver);
+      require(videoBefore != null && audioBefore != null && outputBefore != null, "Missing live outputs");
+    }
+    sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+    await("D-pad to select Balanced", () -> cinema.getSharedPreferences("cinema", 0).getInt("playoutBuffer", -1) == 500);
+    sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+    await("D-pad to select Smooth", () -> cinema.getSharedPreferences("cinema", 0).getInt("playoutBuffer", -1) == 3000);
     cinema.command("offset", "325", cinema.getResources());
-    // At this early switch all source audio is still retained, beginning at sample zero.
+    // The track keeps its original sample counter while the longer buffer fills.
     long[] audioMarker = {-1};
     long blueAt = stream.until("delayed blue frame", 5350, () -> {
       if (audioMarker[0] < 0 && playedPcm() >= 44100 * 3 / 2)
@@ -205,6 +217,11 @@ public final class AirMediaProbe extends Instrumentation {
     long shortDelay = redAt - 5500;
     require(Math.abs(shortDelay - 385) <= 200, "Unexpected short-buffer picture delay: " + shortDelay);
     require(receiver.recoveries == failures, "Timing changes caused codec/output failures");
+    synchronized (receiver) {
+      require(videoField.get(receiver) == videoBefore, "Changing the preset replaced the live video decoder");
+      require(audioField.get(receiver) == audioBefore, "Changing the preset replaced the live AAC decoder");
+      require(outputField.get(receiver) == outputBefore, "Changing the preset replaced the live audio output");
+    }
     mark("60 ms buffer, +325 ms video: red delay " + shortDelay + " ms; PCM advanced " +
         playedPcm() + " frames, no unexpected codec recovery");
   }
